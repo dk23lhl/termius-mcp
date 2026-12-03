@@ -3,6 +3,7 @@ reachable, so anything that types must fail closed and reads must say they are p
 import asyncio
 import http.server
 import json
+import sys
 import threading
 
 import pytest
@@ -61,6 +62,33 @@ def test_foreign_page_on_the_port_is_ignored(monkeypatch):
     serve(monkeypatch, [target(3, origin="file:///Applications/Other.app/")])
     with pytest.raises(RuntimeError, match="no Termius main window"):
         server._target_ws()
+
+
+WIN_ORIGIN = "file:///C:/Users/me/AppData/Local/Programs/Termius/"
+
+
+def test_windows_window_match_ignores_case_but_not_the_install_path(monkeypatch):
+    """Chromium may report the drive letter or path in another case on Windows; a page
+    from a sibling directory (same prefix without the slash) is still foreign."""
+    monkeypatch.setattr(server, "WINDOWS", True)
+    monkeypatch.setattr(server, "TERMIUS_ORIGIN", WIN_ORIGIN)
+    serve(monkeypatch, [target(3, origin=WIN_ORIGIN.lower())])
+    assert server._target_ws() == ("ws://127.0.0.1:9222/devtools/page/3", 1)
+    serve(monkeypatch, [target(3, origin="file:///C:/Users/me/AppData/Local/Programs/TermiusX/")])
+    with pytest.raises(RuntimeError, match="no Termius main window"):
+        server._target_ws()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows install location")
+def test_windows_origin_is_the_per_user_install_or_termius_app_dir(monkeypatch):
+    monkeypatch.delenv("TERMIUS_APP_DIR", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", r"C:\Users\me\AppData\Local")
+    assert server._termius_origin() == WIN_ORIGIN
+    monkeypatch.setenv("TERMIUS_APP_DIR", r"D:\Apps\Termius")
+    assert server._termius_origin() == "file:///D:/Apps/Termius/"
+    monkeypatch.setenv("TERMIUS_APP_DIR", r"Apps\Termius")
+    with pytest.raises(ValueError, match="absolute"):
+        server._termius_origin()
 
 
 def test_closed_port_gives_actionable_error(monkeypatch):
@@ -128,8 +156,9 @@ def cdp(monkeypatch, user_agent):
     monkeypatch.setattr(server.websockets, "connect", connect)
 
 
-def test_supported_running_version_proceeds_to_connect(monkeypatch):
-    cdp(monkeypatch, UA.format("9.38.1"))
+@pytest.mark.parametrize("version", ["9.38.1", "10.4.1"])
+def test_supported_running_version_proceeds_to_connect(monkeypatch, version):
+    cdp(monkeypatch, UA.format(version))
     with pytest.raises(Connected):
         run(server.Page().__aenter__())
 
@@ -137,12 +166,23 @@ def test_supported_running_version_proceeds_to_connect(monkeypatch):
 @pytest.mark.parametrize("ua, message", [
     (UA.format("9.39.0"), "running Termius reports 9.39.0"),
     (UA.format("9.38.10"), "running Termius reports 9.38.10"),
+    (UA.format("10.4.10"), "running Termius reports 10.4.10"),
     ("Mozilla/5.0 HeadlessChrome/120.0.0.0 Safari/537.36", "does not report a Termius"),
 ])
 def test_other_running_versions_are_refused_before_any_connection(monkeypatch, ua, message):
     """The running app decides, not the bundle on disk (which may already be updated)."""
     cdp(monkeypatch, ua)
     with pytest.raises(RuntimeError, match=message):
+        run(server.Page().__aenter__())
+
+
+def test_termius_version_override_accepts_only_that_build(monkeypatch):
+    monkeypatch.setattr(server, "TERMIUS_VERSIONS", ("10.5.0",))
+    cdp(monkeypatch, UA.format("10.5.0"))
+    with pytest.raises(Connected):
+        run(server.Page().__aenter__())
+    cdp(monkeypatch, UA.format("10.4.1"))
+    with pytest.raises(RuntimeError, match="targets Termius 10.5.0"):
         run(server.Page().__aenter__())
 
 
@@ -175,7 +215,7 @@ def proxied_cdp(monkeypatch):
 
     def http_pages(connection, request):
         port = state["port"]
-        pages = {"/json/version": {"User-Agent": UA.format("9.38.1")},
+        pages = {"/json/version": {"User-Agent": UA.format(server.SUPPORTED_VERSIONS[-1])},
                  "/json/list": [{"url": f"{server.TERMIUS_ORIGIN}main.html?type=primary",
                                  "webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/devtools/page/1"}]}
         if request.path in pages:
