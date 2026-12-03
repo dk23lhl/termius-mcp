@@ -14,7 +14,7 @@ from mcp.client.stdio import stdio_client
 DEFAULT_TOOLS = {
     "list_hosts", "list_terminal_sessions", "read_terminal", "connect_host",
     "claim_terminal", "release_terminal", "run_command", "send_text", "send_key",
-    "switch_terminal", "close_terminal", "list_sftp_sessions", "sftp_upload",
+    "switch_terminal", "close_terminal", "list_sftp_sessions", "open_sftp", "sftp_upload",
     "sftp_transfer_status",
 }
 

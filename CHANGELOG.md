@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Accept Termius 10.4.1 as well as 9.38.1. `TERMIUS_VERSION` names one exact build
+  instead, for an operator's own compatibility review.
+- Recognise the SFTP view of Termius 10.4.1: it no longer has the 9.38.1
+  `handleTransferFromLocalToLeft/Right` handlers this adapter looked for, so every SFTP
+  call failed with "open exactly one SFTP view" while one was open. The view is now found
+  by the fields the adapter actually uses, and "no view open" is told apart from "several".
+- `list_sftp_sessions` reports both panes with their state (empty, connecting, connected,
+  error) and any password or host-key prompt, and `view_open: false` instead of an error
+  when no SFTP view exists. A pane that is still connecting to a new host is no longer
+  listed (or uploaded to) under its previous session.
+- Add `open_sftp`: connect a saved host in an SFTP pane through Termius' own connection
+  flow, opening the SFTP view first when needed, set an empty other pane to Local, and
+  optionally go to a directory (reported with Termius' own error when it cannot). Same
+  host again only navigates. Honours `TERMIUS_CONNECT_ALLOW` and `TERMIUS_HOSTKEY`.
+  A freshly mounted view (no `hostRight` key in its state yet) is recognised too.
+
 - Refuse common REPL and shell continuation prompts (`>`, `>>>`, zsh `dquote>`, psql, mysql,
   sqlite, irb/pry, redis-cli) before typing a command.
 - Anchor command capture on the first row of the prompt line and skip the whole echoed line.

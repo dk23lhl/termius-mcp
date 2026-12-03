@@ -237,12 +237,12 @@ def _advertised_tools(keychain_env):
 @pytest.mark.parametrize("value", [None, "", "0", "yes"])
 def test_list_keychain_is_not_advertised_unless_enabled(value):
     tools = _advertised_tools(value)
-    assert "list_keychain" not in tools and len(tools) == 14
+    assert "list_keychain" not in tools and len(tools) == 15
 
 
 def test_list_keychain_is_advertised_when_enabled():
     tools = _advertised_tools("1")
-    assert "list_keychain" in tools and len(tools) == 15
+    assert "list_keychain" in tools and len(tools) == 16
 
 
 def test_echo_is_seen_by_its_text_when_the_cursor_does_not_move(bridge, term, monkeypatch):
