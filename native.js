@@ -1,4 +1,4 @@
-// Local adapter based on static inspection of Termius 9.38.1. Private APIs:
+// Local adapter based on inspection of Termius 9.38.1 and 10.4.1. Private APIs:
 // missing/ambiguous shapes are refused. No credentials or arbitrary Redux data
 // cross the bridge. Runtime compatibility must still be checked on the real app.
 (() => {
@@ -17,6 +17,14 @@
     }
     return result;
   };
+  const instances = pred => {
+    const found = new Set();
+    for (const f of fibers()) {
+      const n = f.stateNode;
+      try { if (n && typeof n === 'object' && !(n instanceof Node) && pred(n)) found.add(n); } catch (e) {}
+    }
+    return [...found];
+  };
   const store = () => {
     for (const f of fibers()) {
       const p = f.memoizedProps;
@@ -25,24 +33,100 @@
     }
     throw new Error('compatible Termius store not found');
   };
+  // The two-panel SFTP component. Identified by what this adapter uses (the shared
+  // transfer entry point, both pane sessions and both pane hosts), not by the
+  // per-direction handler names: 9.38.1 had handleTransferFromLocalToLeft/Right,
+  // 10.4.1 replaced them with handleTransferFromSystemToLeft/Right.
+  // A freshly mounted view's state is {dragSource, hostLeft: 'localhost'}: hostRight
+  // only appears once that pane has been given a host, so either key will do.
+  const isPane = n => typeof n.handleTransfer === 'function'
+    && 'sftpSessionLeft' in n && 'sftpSessionRight' in n
+    && !!n.state && typeof n.state === 'object' && ('hostLeft' in n.state || 'hostRight' in n.state);
+  const panes = () => instances(isPane);
+  const maybePane = () => {
+    const found = panes();
+    if (found.length > 1) throw new Error(`${found.length} SFTP views are mounted in this Termius window; nothing was done`);
+    return found[0] || null;
+  };
   const pane = () => {
-    const found = new Set();
-    for (const f of fibers()) {
-      const n = f.stateNode;
-      if (n && typeof n.handleTransferFromLocalToLeft === 'function'
-          && typeof n.handleTransferFromLocalToRight === 'function'
-          && typeof n.handleTransfer === 'function') found.add(n);
+    const p = maybePane();
+    if (!p) throw new Error('no SFTP view is open in this Termius window; call open_sftp, or open SFTP in Termius');
+    return p;
+  };
+  const SIDES = ['Left', 'Right'];
+  // One container per pane (sftp-container-left/right): it runs the connection flow,
+  // holds the connected session and the listing state. Tied to the pane through the
+  // session callback the pane hands it, so a container of some other view never matches.
+  const containers = p => {
+    const out = {};
+    for (const n of instances(n => typeof n.ensureSession === 'function' && n.props
+        && typeof n.props.sftpContainerId === 'string')) {
+      for (const side of SIDES) {
+        if (n.props.onSessionUpdate === p['handleSessionUpdate' + side]
+            || (!p['handleSessionUpdate' + side] && n.props.sftpContainerId === 'sftp-container-' + side.toLowerCase())) {
+          if (out[side] && out[side] !== n) throw new Error(`SFTP ${side.toLowerCase()} pane is ambiguous; nothing was done`);
+          out[side] = n;
+        }
+      }
     }
-    if (found.size !== 1) throw new Error('open exactly one SFTP view in this Termius window');
-    return [...found][0];
+    return out;
+  };
+  const hostLabel = h => h === 'localhost' ? 'Local'
+    : h && typeof h === 'object' ? h.label || h.address || null : h ? String(h) : null;
+  const hostKey = h => h == null ? null : h === 'localhost' ? 'localhost'
+    : typeof h === 'object' ? String(h.id ?? h.local_id ?? `${h.address}|${h.label}`) : String(h);
+  // What one pane shows. `connected` only when the container's live session is the one
+  // the pane will transfer with AND it belongs to the requested host: right after a host
+  // change the pane still holds the previous session until the new one connects.
+  const paneStatus = (p, side, cs) => {
+    const host = p.state?.['host' + side], session = p['sftpSession' + side], c = cs[side];
+    const local = host === 'localhost';
+    const out = {side: side.toLowerCase(), host: hostLabel(host),
+      address: host && typeof host === 'object' ? host.address || null : null, local,
+      status: 'empty', session_id: null, directory: null, loading: false, error: null, prompt: null};
+    if (!host) return out;
+    if (!c) {
+      out.status = session?.sessionId ? 'connected' : 'connecting';
+    } else {
+      const st = c.state || {};
+      const want = hostLabel(host);
+      const sameHost = local ? !!st.isLocal
+        : !st.isLocal && !!st.connectedHostName
+          && [host.label, host.address, want].includes(st.connectedHostName);
+      out.loading = !!st.isLoading;
+      out.error = st.error ? String(st.error).slice(0, 500) : null;
+      if (st.connectionError) {
+        out.status = 'error'; out.error = String(st.connectionError).slice(0, 500);
+      } else if (c.session && c.session === session && session.sessionId && sameHost) {
+        out.status = 'connected';
+      } else {
+        out.status = 'connecting';
+      }
+    }
+    if (out.status === 'connected') {
+      out.session_id = session.sessionId;
+      out.directory = session.path?.path || null;
+    } else if (out.status === 'connecting') {
+      // A connection flow that waits for the human: a password field or a host-key question.
+      const el = document.getElementById('sftp-container-' + side.toLowerCase());
+      const text = (el && typeof el.textContent === 'string' && el.textContent) || '';
+      if (/can not be established|host key|fingerprint/i.test(text)) out.prompt = 'host-key';
+      else if (el && typeof el.querySelector === 'function' && el.querySelector('input[type="password"]')) out.prompt = 'password';
+    }
+    return out;
   };
   const dispatch = (s, type, payload) => s.dispatch({type, payload, meta: {scope: 'local'}});
   const requireSession = (s, id) => {
     if (!s.getState().terminal?.all?.[id]) throw new Error('terminal session not found');
   };
   const norm = s => String(s || '').replace(/\/+$/, '') || '/';
-  const sessionEntries = p => ['Left', 'Right'].map(side => ({side, session: p['sftpSession' + side],
-    host: p.state?.['host' + side]})).filter(e => e.session?.sessionId);
+  // Connected panes only: a pane whose new host is still connecting holds the PREVIOUS
+  // session, which must never be listed or uploaded to under the new host's name.
+  const sessionEntries = p => {
+    const cs = containers(p);
+    return SIDES.map(side => ({side, session: p['sftpSession' + side], host: p.state?.['host' + side],
+      status: paneStatus(p, side, cs)})).filter(e => e.session?.sessionId && e.status.status === 'connected');
+  };
   const transferQueue = s => {
     // 9.38.1 reducers serialize the Map as [...map] after every add/remove.
     const rows = s.getState().transferStreams;
@@ -87,6 +171,156 @@
     address: typeof e.host === 'object' ? e.host?.address || null : null,
     directory: e.session.path?.path || null,
   }));
+  // Both panes whatever their state, and whether the SFTP view exists at all.
+  bridge.sftpPanes = () => {
+    const p = maybePane();
+    if (!p) return {view_open: false, panes: []};
+    const cs = containers(p);
+    return {view_open: true, panes: SIDES.map(side => paneStatus(p, side, cs))};
+  };
+
+  // The app root owns navigation (openTab) and the live Host instances the connection
+  // flow needs (redux holds plain copies without the Host getters).
+  const appRoot = () => {
+    const found = instances(n => typeof n.openTab === 'function' && typeof n.openSftpTab === 'function');
+    if (found.length !== 1) throw new Error('Termius navigation not found; open SFTP in Termius by hand');
+    return found[0];
+  };
+  const liveHost = (app, h) => {
+    const pools = [app.props?.existingHosts];
+    for (const n of instances(n => typeof n.connectToHostsImpl === 'function')) pools.push(n.props?.hosts);
+    for (const pool of pools) {
+      const hits = (Array.isArray(pool) ? pool : []).filter(x => x && x.local_id === h.local_id);
+      if (hits.length === 1) return hits[0];
+      if (hits.length > 1) throw new Error(`${hits.length} live entries for ${JSON.stringify(h.label)}; nothing was opened`);
+    }
+    throw new Error(`no live host entry for ${JSON.stringify(h.label)}; open the Hosts screen once, then retry`);
+  };
+  const savedHost = label => {
+    const want = String(label || '').trim().toLowerCase();
+    if (!want) throw new Error('host label is empty');
+    const hits = (store().getState().entities?.hosts || []).filter(h => String(h.label || '').toLowerCase() === want);
+    if (hits.length === 0) throw new Error(`no saved host is labelled ${JSON.stringify(label)} (see list_hosts)`);
+    if (hits.length > 1) throw new Error(`${hits.length} saved hosts are labelled ${JSON.stringify(label)}; rename one in Termius`);
+    return hits[0];
+  };
+  const SFTP_PATH = '/sftp';
+  const sftpPath = app => app.sftpTab?.id || SFTP_PATH;
+  const showSftp = (app, s) => {
+    if (s.getState().navigation?.localPath !== sftpPath(app)) app.openTab(sftpPath(app));
+  };
+  const until = async (fn, ms) => {
+    const end = Date.now() + ms;
+    for (;;) {
+      const v = fn();
+      if (v || Date.now() >= end) return v;
+      await new Promise(r => setTimeout(r, 100));
+    }
+  };
+
+  // Connect a SAVED host (exact label, unique) in one pane of the SFTP view, opening the
+  // view first when it is not mounted. side: 'left' | 'right' | 'auto'. auto reuses a pane
+  // that already shows this host, else takes an empty pane, else replaces the remote pane
+  // next to a Local one; two remote panes need an explicit side. A pane with unsaved
+  // edited files, or one still connecting, is never replaced. An empty other pane is set
+  // to Local, which upload needs. The app's own connection flow picks identity, keys and
+  // jump hosts; nothing secret is read or passed. dryRun changes nothing at all.
+  bridge.openSftp = async ({label, side = 'auto', dry_run: dryRun = false}) => {
+    if (!['auto', 'left', 'right'].includes(side)) throw new Error(`side must be auto, left or right, not ${JSON.stringify(side)}`);
+    const s = store(), h = savedHost(label), app = appRoot(), live = liveHost(app, h);
+    const plan = {label: h.label || null, address: h.address || null, dry_run: !!dryRun,
+      view_opened: false, side: null, action: null, replaced: null, local_pane: null};
+    let p = maybePane();
+    if (!p) {
+      plan.view_opened = true;
+      // A freshly mounted view starts with Local on the left and nothing on the right.
+      if (dryRun) return {...plan, side: side === 'left' ? 'left' : 'right', action: 'connect',
+        local_pane: side === 'left' ? 'set-right' : 'already'};
+      app.openTab(sftpPath(app));
+      p = await until(maybePane, 5000);
+      if (!p) throw new Error('the SFTP view did not open within 5s; nothing was connected');
+      // Its containers mount in the same commit; give React the tick it needs.
+      await until(() => Object.keys(containers(p)).length === 2, 2000);
+    }
+    const cs = containers(p);
+    const status = Object.fromEntries(SIDES.map(x => [x, paneStatus(p, x, cs)]));
+    const key = hostKey(live);
+    const shows = x => hostKey(p.state['host' + x]) === key;
+    let pick;
+    if (side !== 'auto') pick = side === 'left' ? 'Left' : 'Right';
+    else {
+      const same = SIDES.filter(shows);
+      const empty = SIDES.filter(x => status[x].status === 'empty');
+      const localOnly = SIDES.filter(x => status[x].local);
+      if (same.length) pick = same.find(x => status[x].status === 'connected') || same[0];
+      else if (empty.includes('Right')) pick = 'Right';
+      else if (empty.length) pick = empty[0];
+      else if (localOnly.length === 1) pick = SIDES.find(x => x !== localOnly[0]);
+      else if (localOnly.length === 2) pick = 'Right';
+      else throw new Error(`both SFTP panes show remote hosts (${status.Left.host}, ${status.Right.host}); `
+        + 'pass side=left or side=right to choose which one to replace. Nothing was changed.');
+    }
+    const other = pick === 'Left' ? 'Right' : 'Left', cur = status[pick], c = cs[pick];
+    plan.side = pick.toLowerCase();
+    if (shows(pick) && cur.status !== 'empty') {
+      plan.action = cur.status === 'error' ? 'reconnect' : 'reuse';
+    } else {
+      if (cur.status === 'connecting') throw new Error(`the ${plan.side} pane is still connecting to `
+        + `${cur.host}; wait for it or choose the other side. Nothing was changed.`);
+      if (c && typeof c.getSftpContainerChangedFiles === 'function' && c.getSftpContainerChangedFiles().length)
+        throw new Error(`the ${plan.side} pane has edited files not uploaded back yet; handle them in Termius first. Nothing was changed.`);
+      plan.action = 'connect';
+      plan.replaced = cur.status === 'empty' ? null : cur.host;
+    }
+    plan.local_pane = status[other].local ? 'already' : status[other].status === 'empty' ? 'set-' + other.toLowerCase() : null;
+    if (dryRun) return plan;
+    showSftp(app, s);
+    if (plan.action === 'connect') {
+      if (c && typeof c.handleHostSelected === 'function') c.handleHostSelected(live);
+      else if (typeof p['handleConnect' + pick] === 'function') p['handleConnect' + pick](live);
+      else throw new Error('unsupported native SFTP interface: no pane connect entry point');
+    } else if (plan.action === 'reconnect') {
+      if (!c || typeof c.handleReconnect !== 'function') throw new Error('unsupported native SFTP interface: no reconnect entry point');
+      c.handleReconnect();
+    }
+    if (plan.local_pane?.startsWith('set-')) {
+      // The same state the view starts with ("localhost" = the Local file system).
+      if (typeof p['handleConnect' + other] === 'function') p['handleConnect' + other]('localhost');
+      else plan.local_pane = null;
+    }
+    return plan;
+  };
+
+  // Navigate one CONNECTED pane, named by its session id, to an absolute directory
+  // through the pane's own handler (history, listing and pane session stay in step).
+  bridge.sftpChangeDirectory = async (session, directory) => {
+    if (typeof directory !== 'string' || !directory.startsWith('/') || /[\x00-\x1f\x7f-\x9f]/.test(directory))
+      throw new Error('directory must be an absolute path without control characters');
+    const p = pane(), cs = containers(p);
+    const hits = sessionEntries(p).filter(e => e.session.sessionId === session);
+    if (hits.length !== 1) throw new Error('SFTP session missing, ambiguous or not connected; see list_sftp_sessions');
+    const side = hits[0].side, c = cs[side];
+    if (!c || typeof c.handleChangeDirectory !== 'function') throw new Error('unsupported native SFTP interface: no directory change entry point');
+    const before = c.state?.error || null;
+    await c.handleChangeDirectory(directory);
+    const now = p['sftpSession' + side];
+    const where = now?.path?.path || null;
+    if (now?.sessionId !== session) throw new Error('the pane changed session while navigating; check list_sftp_sessions');
+    const reached = norm(where) === norm(directory);
+    let err = null, dismissed = false;
+    if (!reached) {
+      // The pane records a failed change in state.error (applied on React's next commit)
+      // and shows it as an Error dialog of this pane. That dialog only reports what is
+      // returned here, so it is closed; no other dialog is ever touched. An error that
+      // was already showing is not told apart (same text): it is reported the same way.
+      await until(() => c.state?.error && c.state.error !== before, 1000);
+      if (c.state?.error) {
+        err = String(c.state.error).slice(0, 500);
+        if (typeof c.handleCloseError === 'function') { c.handleCloseError(); dismissed = true; }
+      }
+    }
+    return {session, side: side.toLowerCase(), directory: where, reached, error: err, error_dialog_closed: dismissed};
+  };
 
   bridge.startUpload = async request => {
     const {token, session, local_path, local_directory, filename, remote_directory, size} = request;
@@ -108,11 +342,11 @@
     }
     const p = pane(), s = store(), entries = sessionEntries(p);
     const hits = entries.filter(e => e.session.sessionId === session && session !== 'local-session');
-    if (hits.length !== 1) throw new Error('remote SFTP session missing or ambiguous');
+    if (hits.length !== 1) throw new Error('remote SFTP session missing, ambiguous or not connected; see list_sftp_sessions');
     const target = hits[0].session;
-    if (norm(target.path?.path) !== norm(remote_directory)) throw new Error('remote directory differs from the SFTP pane; navigate there first');
+    if (norm(target.path?.path) !== norm(remote_directory)) throw new Error('remote directory differs from the SFTP pane; navigate there first (open_sftp with directory)');
     const locals = entries.filter(e => e.session.sessionId === 'local-session');
-    if (locals.length !== 1) throw new Error('keep one SFTP pane connected to Local for native upload');
+    if (locals.length !== 1) throw new Error('keep the other SFTP pane connected to Local for native upload (open_sftp does this when that pane is empty)');
     if (typeof target.clone !== 'function' || typeof locals[0].session.clone !== 'function'
         || typeof s.subscribe !== 'function') {
       throw new Error('unsupported native SFTP interface');

@@ -173,6 +173,47 @@ maintainer-reported summary, not a reproducible public record of those private
 live sessions. Progress observations came from native events, not visual
 verification of progress-bar pixels.
 
+## SFTP checks on Termius 10.4.1
+
+On 2026-12-03, with Termius 10.4.1 (`TERMIUS_VERSION=10.4.1`), one SFTP view and one
+authorized saved host (key authentication, no jump host):
+
+- Reproduced the failure: `list_sftp_sessions` answered "open exactly one SFTP view"
+  while one was open. 10.4.1 renamed the per-direction transfer handlers the adapter
+  identified the view by; the pane sessions, host state, `handleTransfer` signature
+  and tuple-array transfer queue are unchanged.
+- Both panes listed with their state; `open_sftp` dry runs chose the expected sides.
+- From the Hosts screen, `open_sftp` switched to SFTP, connected the host in the left
+  pane through Termius' connection flow and went to a directory; a same-host call only
+  navigated; a missing directory returned Termius' "No such file" and closed that
+  pane's error dialog. The panes were then restored as they were.
+- One 35-byte text upload through the native queue reached `completed`.
+
+After a Termius restart, with no version override and the SFTP view never opened:
+
+- `list_sftp_sessions` returned `view_open: false`; the `open_sftp` dry run planned to
+  open the view.
+- The first real `open_sftp` opened the SFTP screen but then reported "the SFTP view did
+  not open within 5s": a view nobody has touched has state `{dragSource, hostLeft}`
+  without a `hostRight` key, which the view locator required. Fixed, with a regression
+  fixture; the next call found the fresh view, connected the host on the empty right
+  pane and went to the requested directory.
+- One 37-byte upload into a directory reached through `open_sftp` reached `completed`.
+
+Through a live MCP client session, after the fix:
+
+- From a terminal tab with the right pane empty, one `open_sftp` call switched to SFTP
+  and connected the host.
+- After another restart (Hosts screen, SFTP view never mounted), one `open_sftp` call
+  with a directory opened the SFTP view, connected the host on the right pane next to
+  Local and went to the directory; `list_sftp_sessions` then listed both panes.
+- A 45-byte upload reached `completed`, also through `sftp_transfer_status`. A missing
+  directory, an unknown side or host label, and a remote directory other than the
+  pane's were each refused or reported without side effects.
+
+Not covered: password and host-key prompts in the SFTP connection flow, jump hosts,
+connection errors, terminal tools on 10.4.1.
+
 ## Not established by the live checks
 
 - Actual network failure, cancellation, native Retry or overwrite-conflict flows.
