@@ -55,7 +55,7 @@ function fixture() {
     }};
   const root = {__reactContainer$test: {memoizedProps: {store}, child: {stateNode: pane}}};
   const context = vm.createContext({window: {__kc: {}}, document: {getElementById: id => id === 'root' ? root : null},
-    Node: class {}, Map, console, setTimeout});
+    Node: class {}, Map, console, setTimeout, clearTimeout});
   if (fs.existsSync(file)) vm.runInContext(fs.readFileSync(file, 'utf8'), context);
   return {bridge: context.window.__kc, state, pane, actions, observers, stream: () => stream,
     setTransferStreams, queueSet, queueDelete, uploads: () => uploads};
@@ -229,7 +229,7 @@ function sftpFixture({mounted = true, left = 'localhost', right, rightConnected 
   const appFiber = {stateNode: app, get child() { return isMounted ? paneFiber : null; }};
   const root = {__reactContainer$test: {memoizedProps: {store}, child: appFiber}};
   const context = vm.createContext({window: {__kc: {}}, document: {getElementById: id => id === 'root' ? root : null},
-    Node: class {}, Map, console, setTimeout});
+    Node: class {}, Map, console, setTimeout, clearTimeout});
   vm.runInContext(fs.readFileSync(file, 'utf8'), context);
   return {bridge: context.window.__kc, pane, cs, app, state, log, live, connect};
 }
@@ -340,4 +340,67 @@ test('directory change goes through the pane and reports a failure with its nati
   assert.equal(f.cs.Right.state.error, undefined);
   await assert.rejects(() => f.bridge.sftpChangeDirectory('remote-Right', 'relative'), /absolute/);
   await assert.rejects(() => f.bridge.sftpChangeDirectory('nope', '/srv'), /not connected/);
+});
+
+test('sftpPanes embeds connected sessions when view_open is true and matches sftpSessions', () => {
+  const f = sftpFixture({right: 'a'});
+  const view = f.bridge.sftpPanes();
+  assert.equal(view.view_open, true);
+  assert.deepEqual(plain(view.sessions), plain(f.bridge.sftpSessions()));
+  const closed = sftpFixture({mounted: false}).bridge.sftpPanes();
+  assert.deepEqual(plain(closed), {view_open: false, panes: []});
+});
+
+test('waitTransfer wakes immediately on completion or error and returns snapshot on wait-slice timeout', async () => {
+  const f1 = fixture();
+  await f1.bridge.startUpload(request);
+  await flush();
+  const slice = await f1.bridge.waitTransfer('job-1', 30);
+  assert.equal(slice.status, 'running');
+  const t0 = Date.now();
+  setTimeout(() => { f1.stream().emit('error', [{error: 'transient'}]); }, 20);
+  const errored = await f1.bridge.waitTransfer('job-1', 2000);
+  assert.ok(Date.now() - t0 < 500);
+  assert.equal(errored.status, 'failed');
+
+  const f2 = fixture();
+  await f2.bridge.startUpload(request);
+  await flush();
+  const t1 = Date.now();
+  setTimeout(() => { f2.stream().filesTransferred = 1; f2.stream().emit('end'); }, 20);
+  const done = await f2.bridge.waitTransfer('job-1', 2000);
+  assert.ok(Date.now() - t1 < 500);
+  assert.equal(done.status, 'completed');
+  const instant = await f2.bridge.waitTransfer('job-1', 2000);
+  assert.equal(instant.status, 'completed');
+});
+
+test('native.js scans React fibers once per sftpPanes/openSftp call and caches the store', async () => {
+  let rootLookups = 0;
+  class Host { constructor(o) { Object.assign(this, o); } }
+  const liveA = new Host({local_id: 1, id: 11, label: 'server-a', address: '192.0.2.1'});
+  const state = {navigation: {localPath: '/sftp'}, terminal: {all: {}}, transferStreams: [],
+    entities: {hosts: [{local_id: 1, id: 11, label: 'server-a', address: '192.0.2.1'}]}};
+  const store = {getState: () => state, dispatch() {}, subscribe() { return () => {}; }};
+  const pane = {state: {hostLeft: 'localhost', hostRight: liveA},
+    sftpSessionLeft: undefined, sftpSessionRight: undefined,
+    handleTransfer() {}, handleConnectLeft() {}, handleConnectRight() {}};
+  const app = {props: {existingHosts: [liveA]}, sftpTab: {id: '/sftp'}, openSftpTab() {}, openTab() {}};
+  const root = {__reactContainer$test: {memoizedProps: {store}, child: {stateNode: app, child: {stateNode: pane}}}};
+  const ctx = vm.createContext({
+    window: {__kc: {}},
+    document: {getElementById: id => { if (id === 'root') { rootLookups++; return root; } return null; }},
+    Node: class {}, Map, console, setTimeout, clearTimeout,
+  });
+  vm.runInContext(fs.readFileSync(file, 'utf8'), ctx);
+  const b = ctx.window.__kc;
+  rootLookups = 0;
+  b.sftpPanes();
+  assert.equal(rootLookups, 1);
+  rootLookups = 0;
+  await b.openSftp({label: 'server-a', dry_run: true});
+  assert.equal(rootLookups, 1);
+  rootLookups = 0;
+  assert.throws(() => b.closeSession('missing'), /session/);
+  assert.equal(rootLookups, 0);
 });

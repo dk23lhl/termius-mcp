@@ -20,6 +20,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import math
 import os
 import posixpath
 import re
@@ -28,6 +29,7 @@ import time
 import urllib.request
 from urllib.parse import urlparse
 import uuid
+import weakref
 from pathlib import Path
 
 import websockets
@@ -237,53 +239,180 @@ def _target_ws() -> tuple[str, int]:
     return url, len(primary)
 
 
+CDP_IDLE_SECONDS = float(os.environ.get("TERMIUS_CDP_IDLE", "60"))
+BRIDGE_MISSING = "__TERMIUS_BRIDGE_MISSING__"
+_CDP_POOL: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _CDPConnection] = weakref.WeakKeyDictionary()
+_CDP_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+
+
+def _cdp_config() -> tuple:
+    return (PORT, TERMIUS_VERSIONS, LOOPBACK, websockets.connect)
+
+
+def _loop_lock(loop: asyncio.AbstractEventLoop) -> asyncio.Lock:
+    lock = _CDP_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _CDP_LOCKS[loop] = lock
+    return lock
+
+
+class _CDPConnection:
+    def __init__(self, loop: asyncio.AbstractEventLoop, url: str, ws, config: tuple) -> None:
+        self.loop = loop
+        self.url = url
+        self.ws = ws
+        self.config = config
+        self.next_id = 0
+        self.pending: dict[int, asyncio.Future] = {}
+        self.active_users = 0
+        self.closed = False
+        self.reader_task = loop.create_task(self._reader())
+
+    def matches(self, url: str, config: tuple) -> bool:
+        return not self.closed and self.url == url and self.config == config
+
+    async def _reader(self) -> None:
+        close_exc: BaseException | None = None
+        try:
+            while not self.closed:
+                try:
+                    raw = await asyncio.wait_for(self.ws.recv(), timeout=max(0.1, CDP_IDLE_SECONDS))
+                except TimeoutError:
+                    if self.active_users == 0 and not self.pending:
+                        break
+                    continue
+                msg = json.loads(raw)
+                msg_id = msg.get("id")
+                if msg_id is None:
+                    continue
+                fut = self.pending.pop(msg_id, None)
+                if fut is None or fut.done():
+                    continue
+                if "error" in msg:
+                    fut.set_exception(RuntimeError(
+                        "CDP evaluation failed: " + str(msg["error"].get("message", "unknown error"))))
+                    continue
+                res = msg.get("result", {})
+                if "exceptionDetails" in res:
+                    d = res["exceptionDetails"]
+                    text = (d.get("exception") or {}).get("description") or d.get("text")
+                    fut.set_exception(RuntimeError(str(text).splitlines()[0]))
+                    continue
+                fut.set_result(res.get("result", {}).get("value"))
+        except asyncio.CancelledError as exc:
+            close_exc = exc
+        except BaseException as exc:
+            close_exc = exc
+        finally:
+            self.closed = True
+            if _CDP_POOL.get(self.loop) is self:
+                _CDP_POOL.pop(self.loop, None)
+            err = (close_exc if isinstance(close_exc, Exception)
+                   else RuntimeError("CDP connection closed"))
+            for fut in self.pending.values():
+                if not fut.done():
+                    fut.set_exception(err)
+            self.pending.clear()
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                transport = getattr(self.ws, "transport", None)
+                if transport is not None:
+                    transport.close()
+            else:
+                with contextlib.suppress(BaseException):
+                    await asyncio.wait_for(self.ws.close(), timeout=1.0)
+
+    async def eval(self, expr: str):
+        if self.closed:
+            raise RuntimeError("CDP connection closed")
+        self.next_id += 1
+        req_id = self.next_id
+        fut = self.loop.create_future()
+        self.pending[req_id] = fut
+        try:
+            await self.ws.send(json.dumps({
+                "id": req_id, "method": "Runtime.evaluate",
+                "params": {"expression": expr, "returnByValue": True, "awaitPromise": True},
+            }))
+            return await fut
+        finally:
+            self.pending.pop(req_id, None)
+
+    async def close(self) -> None:
+        self.closed = True
+        if _CDP_POOL.get(self.loop) is self:
+            _CDP_POOL.pop(self.loop, None)
+        if not self.reader_task.done():
+            self.reader_task.cancel()
+            with contextlib.suppress(BaseException):
+                await self.reader_task
+        else:
+            with contextlib.suppress(BaseException):
+                await asyncio.wait_for(self.ws.close(), timeout=1.0)
+
+
 class Page:
+    supports_wait = True
+
     def __init__(self) -> None:
-        self.ws = None
-        self.n = 0
+        self._conn: _CDPConnection | None = None
         self.windows = 1
 
     async def __aenter__(self):
-        _check_running_version()
-        url, self.windows = _target_ws()
-        self.ws = await websockets.connect(url, max_size=64 * 1024 * 1024, proxy=None)
-        try:
-            # Cheap probe first; the full source is only sent when this version is missing.
-            if not await self.eval(f"!!(window.__kcBridges && {KC})"):
-                await self.eval(INSTALL)
-        except BaseException:
-            await self.ws.close()
-            raise
+        loop = asyncio.get_running_loop()
+        cfg = _cdp_config()
+        async with _loop_lock(loop):
+            cached = _CDP_POOL.get(loop)
+            if cached is not None and not cached.closed and cached.config == cfg:
+                url, self.windows = await asyncio.to_thread(_target_ws)
+                if cached.matches(url, cfg):
+                    cached.active_users += 1
+                    self._conn = cached
+                    return self
+                await cached.close()
+            elif cached is not None:
+                await cached.close()
+
+            await asyncio.to_thread(_check_running_version)
+            url, self.windows = await asyncio.to_thread(_target_ws)
+            ws = await websockets.connect(url, max_size=64 * 1024 * 1024, proxy=None)
+            conn = _CDPConnection(loop, url, ws, cfg)
+            conn.active_users += 1
+            try:
+                self._conn = conn
+                # Cheap probe first; the full source is only sent when this version is missing.
+                if not await self.eval(f"!!(window.__kcBridges && {KC})"):
+                    await self.eval(INSTALL)
+                _CDP_POOL[loop] = conn
+            except BaseException:
+                conn.active_users = max(0, conn.active_users - 1)
+                self._conn = None
+                await conn.close()
+                raise
         return self
 
     async def __aexit__(self, *exc):
-        await self.ws.close()
+        if self._conn is not None:
+            self._conn.active_users = max(0, self._conn.active_users - 1)
+            self._conn = None
 
     async def eval(self, expr: str):
+        if self._conn is None:
+            raise RuntimeError("CDP connection not open")
         async with asyncio.timeout(15):
-            return await self._eval(expr)
-
-    async def _eval(self, expr: str):
-        self.n += 1
-        await self.ws.send(json.dumps({
-            "id": self.n, "method": "Runtime.evaluate",
-            "params": {"expression": expr, "returnByValue": True, "awaitPromise": True},
-        }))
-        while True:
-            msg = json.loads(await self.ws.recv())
-            if msg.get("id") != self.n:
-                continue
-            if "error" in msg:
-                raise RuntimeError("CDP evaluation failed: " + str(msg["error"].get("message", "unknown error")))
-            res = msg.get("result", {})
-            if "exceptionDetails" in res:
-                d = res["exceptionDetails"]
-                text = (d.get("exception") or {}).get("description") or d.get("text")
-                raise RuntimeError(str(text).splitlines()[0])
-            return res.get("result", {}).get("value")
+            return await self._conn.eval(expr)
 
     async def call(self, fn: str, *args):
-        return await self.eval(f"{KC}.{fn}({', '.join(json.dumps(a) for a in args)})")
+        args_js = ", ".join(json.dumps(a) for a in args)
+        expr = (f"(() => {{ const __b = window.__kcBridges && {KC}; "
+                f"if (!__b) return {json.dumps(BRIDGE_MISSING)}; "
+                f"return __b.{fn}({args_js}); }})()")
+        res = await self.eval(expr)
+        if res == BRIDGE_MISSING:
+            await self.eval(INSTALL)
+            return await self.eval(f"{KC}.{fn}({args_js})")
+        return res
 
 
 # ---------- filtering -------------------------------------------------------
@@ -798,6 +927,8 @@ async def list_terminal_sessions() -> str:
     if not ss:
         return "(no open sessions — open one in Termius)"
     rows = []
+    with _claims_mutex():
+        claims = {s["id"]: _read_claim(s["id"]) for s in ss}
     for s in ss:
         cols = [s["id"][:8], s["name"], s["protocol"] or "-", s["address"] or "-",
                 "connected" if s["connected"] else "DISCONNECTED"]
@@ -807,8 +938,7 @@ async def list_terminal_sessions() -> str:
             cols.append("(terminal unreachable)")
         elif not s.get("mounted", True):
             cols.append("background")
-        with _claims_mutex():
-            c = _read_claim(s["id"])
+        c = claims[s["id"]]
         o = _read_opened(s["id"])
         if o:
             cols.append("opened by agent: THIS session" if o.get("token") == OWNER["token"]
@@ -987,20 +1117,33 @@ async def _run_captured(p: Page, s: dict, command: str, timeout: int, token: str
     started = loop.time()
     deadline = started + timeout
     changed_at = started
+    supports_wait = bool(getattr(p, "supports_wait", False))
     while (now := loop.time()) < deadline:
-        # Poll every 0.1 s at first (most commands finish quickly), then every 0.25 s,
-        # and wake exactly when a quiet window would close. The windows themselves are
-        # the same as before: a screen unchanged for PROMPT_QUIET / INPUT_QUIET seconds.
-        wait = 0.1 if now - started < 1.0 else 0.25
-        if previous is not None:
-            for quiet in (PROMPT_QUIET, INPUT_QUIET):
-                if 0 < changed_at + quiet - now < wait:
-                    wait = changed_at + quiet - now
-        await asyncio.sleep(min(wait, deadline - now))
-        try:
-            fresh = await p.call("readCapture", s["id"], token, sig, CAPTURE_HEAD, CAPTURE_TAIL)
-        except Exception as exc:
-            return "observation-lost", last, lost, str(exc)
+        if supports_wait and sig is not None:
+            slice_wait = min(2.0, deadline - now)
+            if previous is not None:
+                for quiet in (PROMPT_QUIET, INPUT_QUIET):
+                    if 0 < changed_at + quiet - now < slice_wait:
+                        slice_wait = changed_at + quiet - now
+            wait_ms = max(1, math.ceil(slice_wait * 1000) + 2)
+            try:
+                fresh = await p.call("waitCapture", s["id"], token, sig, CAPTURE_HEAD, CAPTURE_TAIL, wait_ms)
+            except Exception as exc:
+                return "observation-lost", last, lost, str(exc)
+        else:
+            # Poll every 0.1 s at first (most commands finish quickly), then every 0.25 s,
+            # and wake exactly when a quiet window would close. The windows themselves are
+            # the same as before: a screen unchanged for PROMPT_QUIET / INPUT_QUIET seconds.
+            wait = 0.1 if now - started < 1.0 else 0.25
+            if previous is not None:
+                for quiet in (PROMPT_QUIET, INPUT_QUIET):
+                    if 0 < changed_at + quiet - now < wait:
+                        wait = changed_at + quiet - now
+            await asyncio.sleep(min(wait, deadline - now))
+            try:
+                fresh = await p.call("readCapture", s["id"], token, sig, CAPTURE_HEAD, CAPTURE_TAIL)
+            except Exception as exc:
+                return "observation-lost", last, lost, str(exc)
         if fresh.get("same"):
             signature = previous    # no write, resize or cursor move since the last full read
         else:
@@ -1133,7 +1276,12 @@ async def list_sftp_sessions() -> dict:
     is open, `view_open` is false: open_sftp opens one. No credentials are returned."""
     async with Page() as p:
         view = await p.call("sftpPanes")
-        sessions = await p.call("sftpSessions") if view["view_open"] else []
+        if not view["view_open"]:
+            sessions = []
+        elif "sessions" in view:
+            sessions = view["sessions"]
+        else:
+            sessions = await p.call("sftpSessions")
         return {"view_open": view["view_open"], "sessions": sessions, "panes": view["panes"],
                 "hint": None if view["view_open"] else "no SFTP view is open; call open_sftp",
                 "warning": _window_warning(p) or None}
@@ -1320,16 +1468,22 @@ async def sftp_upload(local_path: str, sftp_session: str, remote_directory: str,
         except (TimeoutError, websockets.ConnectionClosed) as exc:
             return {"transfer_id": token, "status": "unknown", "error": type(exc).__name__,
                     "next_step": "query this transfer ID; upload may have started, do not retry"}
+        supports_wait = bool(getattr(p, "supports_wait", False))
         deadline = asyncio.get_running_loop().time() + timeout
-        while asyncio.get_running_loop().time() < deadline:
+        while (rem := deadline - asyncio.get_running_loop().time()) > 0:
             try:
-                result = await p.call("transferStatus", token)
+                if supports_wait:
+                    wait_ms = max(1, int(round(min(rem, 5.0) * 1000)))
+                    result = await p.call("waitTransfer", token, wait_ms)
+                else:
+                    result = await p.call("transferStatus", token)
             except (RuntimeError, TimeoutError, websockets.ConnectionClosed) as exc:
                 return {"transfer_id": token, "status": "unknown", "error": str(exc),
                         "next_step": "inspect the native transfer queue; do not retry"}
             if result["status"] in {"completed", "failed", "cancelled", "incomplete", "unknown"}:
                 return result
-            await asyncio.sleep(0.5)
+            if not supports_wait:
+                await asyncio.sleep(0.5)
     return {**result, "transfer_id": token, "wait_timed_out": True,
             "next_step": "upload not cancelled; use sftp_transfer_status, do not re-upload"}
 
