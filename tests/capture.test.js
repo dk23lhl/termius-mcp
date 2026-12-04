@@ -8,11 +8,12 @@ const { Terminal } = require('@xterm/headless');
 const SOURCE = fs.readFileSync(path.join(__dirname, '..', 'bridge.js'), 'utf8');
 const write = (t, s) => new Promise(resolve => t.write(s, resolve));
 
-function load(t) {
+function load(t, extra = {}) {
   const mediatorMap = new Map([['a', {terminalApi: {id: 'a', terminal: t}}]]);
   const root = {__reactContainer$test: {memoizedProps: {singletons: {mediatorPool: {mediatorMap}}}}};
   const ctx = vm.createContext({window: {}, Node: class {}, Map, console,
-    document: {getElementById: () => root, contains: () => false, querySelectorAll: () => []}});
+    document: {getElementById: () => root, contains: () => false, querySelectorAll: () => []},
+    ...extra});
   vm.runInContext(SOURCE, ctx);
   return ctx.window.__kc;
 }
@@ -341,4 +342,82 @@ test('short history comes back whole from scrollback', async t => {
   const r = bridge.scrollback('a', 50, 150);
   assert.deepEqual(Array.from(r.lines), ['one', '', 'two']);
   assert.equal(r.omitted, 0);
+});
+
+test('incremental readCapture matches full capture across scrollback growth, viewport edits and resizes', async t => {
+  const terminal = new Terminal({cols: 40, rows: 6, scrollback: 20, allowProposedApi: true});
+  t.after(() => terminal.dispose());
+  const w = withWriteEvents(terminal), bridge = load(terminal);
+  await w('$ ');
+  bridge.startCapture('a', 'inc');
+  await w('job');
+  bridge.resetCapture('a', 'inc');
+
+  const checkEquiv = () => {
+    const capped = bridge.readCapture('a', 'inc', null, 3, 5);
+    const full = bridge.readCapture('a', 'inc');
+    const lines = Array.from(full.lines);
+    const expected = lines.length <= 8
+      ? {lines, head: lines.length, omitted: 0}
+      : {lines: [...lines.slice(0, 3), ...lines.slice(-5)], head: 3, omitted: lines.length - 8};
+    assert.deepEqual(Array.from(capped.lines), expected.lines);
+    assert.equal(capped.head, expected.head);
+    assert.equal(capped.omitted, expected.omitted);
+    assert.equal(capped.history_lost, full.history_lost);
+    return capped;
+  };
+
+  await w('\r\n' + Array.from({length: 12}, (_, i) => `row-${i}`).join('\r\n'));
+  const r1 = checkEquiv();
+  await w('\r\n' + Array.from({length: 10}, (_, i) => `more-${i}`).join('\r\n') + '\r\n\r\n');
+  const r2 = checkEquiv();
+  assert.ok(r2.output_revision > r1.output_revision);
+  await w('\x1b[3;1H\x1b[2KEDITED-IN-VIEW');
+  const r3 = checkEquiv();
+  assert.ok(r3.output_revision > r2.output_revision);
+  await w('');
+  const r4 = checkEquiv();
+  assert.equal(r4.output_revision, r3.output_revision);
+  terminal.resize(25, 6);
+  await w('\r\nAFTER-RESIZE\r\n$ ');
+  const r5 = checkEquiv();
+  assert.equal(r5.resized, true);
+  assert.equal(r5.anchor_lost, false);
+  await w('\r\n' + Array.from({length: 30}, (_, i) => `tail-${i}`).join('\r\n') + '\r\n$ ');
+  const r6 = checkEquiv();
+  assert.equal(r6.history_lost, true);
+  await w('\x1b[3J\r\nFRESH\r\n$ ');
+  checkEquiv();
+  bridge.stopCapture('a', 'inc');
+});
+
+test('waitCapture wakes immediately on write/resize and times out cleanly when quiet', async t => {
+  const terminal = new Terminal({cols: 40, rows: 6, scrollback: 50, allowProposedApi: true});
+  t.after(() => terminal.dispose());
+  const w = withWriteEvents(terminal);
+  const bridge = load(terminal, {setTimeout, clearTimeout});
+  await w('$ ');
+  bridge.startCapture('a', 'wait-1');
+  await w('cmd');
+  bridge.resetCapture('a', 'wait-1');
+  await w('\r\nFIRST');
+  const initial = bridge.readCapture('a', 'wait-1', null, 50, 151);
+
+  const t0 = Date.now();
+  setTimeout(() => { w('\r\nSECOND\r\n$ '); }, 25);
+  const woken = await bridge.waitCapture('a', 'wait-1', initial.sig, 50, 151, 2000);
+  const elapsed = Date.now() - t0;
+  assert.equal(woken.same, undefined);
+  assert.ok(elapsed < 500, `expected early wakeup, took ${elapsed}ms`);
+  assert.deepEqual(Array.from(woken.lines).map(s => s.trimEnd()), ['FIRST', 'SECOND', '$']);
+
+  const quiet = await bridge.waitCapture('a', 'wait-1', woken.sig, 50, 151, 40);
+  assert.equal(quiet.same, true);
+
+  const t1 = Date.now();
+  setTimeout(() => terminal.resize(30, 6), 20);
+  const resized = await bridge.waitCapture('a', 'wait-1', woken.sig, 50, 151, 2000);
+  assert.ok(Date.now() - t1 < 500);
+  assert.equal(resized.resized, true);
+  bridge.stopCapture('a', 'wait-1');
 });
