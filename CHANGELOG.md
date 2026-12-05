@@ -17,6 +17,8 @@
   optionally go to a directory (reported with Termius' own error when it cannot). Same
   host again only navigates. Honours `TERMIUS_CONNECT_ALLOW` and `TERMIUS_HOSTKEY`.
   A freshly mounted view (no `hostRight` key in its state yet) is recognised too.
+- Reuse CDP connections across tool calls, optimize the React Fiber scans, and wait on
+  events instead of fixed polling.
 
 - Refuse common REPL and shell continuation prompts (`>`, `>>>`, zsh `dquote>`, psql, mysql,
   sqlite, irb/pry, redis-cli) before typing a command.
