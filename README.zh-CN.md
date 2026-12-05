@@ -71,7 +71,9 @@ lsof -nP -iTCP:9222 -sTCP:LISTEN
 
 确认只监听 `127.0.0.1:9222` 后再使用。**本机其他进程也能通过此接口访问 renderer 中的数据**；
 回环地址不等于身份认证。用完后退出 Termius，再普通启动，端口即不再开启。
-本 MCP 不会自动开启端口或重启应用。详见 [安全说明](SECURITY.md)。
+本 MCP 不会自动开启端口或重启应用；但当调试端口已开启且主窗口被关闭时，会自动在后台重新打开主窗口
+（`open -g -a /Applications/Termius.app`）并等待页面初始化完成（设置 `TERMIUS_AUTO_WAKE=0` 可关闭，
+`TERMIUS_WAKE_TIMEOUT` 可调整等待秒数，默认 `8`）。详见 [安全说明](SECURITY.md)。
 
 将 [配置样例](codex-mcp.toml.example) 合并到 `~/.codex/config.toml`，把两处
 `/absolute/path/to/termius-mcp` 替换成实际目录，保留原有配置。客户端未加载时，重启或重新加载客户端。

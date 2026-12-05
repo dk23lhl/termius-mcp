@@ -14,8 +14,11 @@ CDP client accepts only the configured `ws://127.0.0.1:<port>` endpoint and a
 Termius primary renderer URL, and it never uses a configured proxy for that traffic.
 It rejects a running Termius whose CDP User-Agent reports a version other than 9.38.1 or
 10.4.1 (or the one build named by `TERMIUS_VERSION`), before injecting anything.
-These checks are compatibility and targeting checks, not authentication of other
-same-user processes.
+If the debug port is already open on macOS and passes both the version check and
+Termius-origin check, but the main window was closed, it can reopen the main window in
+the background (`TERMIUS_AUTO_WAKE=0` disables this) without opening the port or
+restarting Termius. These checks are compatibility and targeting checks, not
+authentication of other same-user processes.
 
 ## Tool permissions and data
 

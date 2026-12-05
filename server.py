@@ -25,6 +25,8 @@ import os
 import posixpath
 import re
 import stat
+import subprocess
+import sys
 import time
 import urllib.request
 from urllib.parse import urlparse
@@ -38,6 +40,7 @@ from mcp.types import ToolAnnotations
 
 PORT = int(os.environ.get("TERMIUS_CDP_PORT", "9222"))
 TERMIUS_ORIGIN = "file:///Applications/Termius.app/"
+TERMIUS_APP = Path("/Applications/Termius.app")
 BRIDGE = ((Path(__file__).parent / "bridge.js").read_text()
           + ";\n" + (Path(__file__).parent / "native.js").read_text())
 BRIDGE_ID = hashlib.sha1(BRIDGE.encode()).hexdigest()[:12]
@@ -186,10 +189,89 @@ SUPPORTED_VERSIONS = ("9.38.1", "10.4.1")
 TERMIUS_VERSIONS = ((os.environ.get("TERMIUS_VERSION", "").strip(),)
                     if os.environ.get("TERMIUS_VERSION", "").strip() else SUPPORTED_VERSIONS)
 UA_VERSION = re.compile(r"\bTermius/(\S+)")
+WAKE_TIMEOUT = _env_int("TERMIUS_WAKE_TIMEOUT", 8, 1, 30)
+WAKE_POLL = 0.15
 # The debug port is loopback only and carries terminal text, so it never goes through a
 # proxy. Both urllib and websockets would otherwise honour HTTP_PROXY when NO_PROXY does
 # not cover 127.0.0.1; see also the proxy=None in Page.__aenter__.
 LOOPBACK = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+class _NoMainWindowError(RuntimeError):
+    def __init__(self, targets: list) -> None:
+        super().__init__(f"Port {PORT} is open but no Termius main window is on it.")
+        self.targets = targets
+
+
+class _WakeInitTimeout(RuntimeError):
+    pass
+
+
+def _auto_wake_enabled() -> bool:
+    return os.environ.get("TERMIUS_AUTO_WAKE", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _can_auto_wake(targets: list) -> bool:
+    return (
+        sys.platform == "darwin"
+        and _auto_wake_enabled()
+        and TERMIUS_APP.exists()
+        and (not targets or any(isinstance(t, dict) and str(t.get("url", "")).startswith(TERMIUS_ORIGIN) for t in targets))
+    )
+
+
+def _reopen_termius_window() -> None:
+    # -g asks LaunchServices to reopen the closed main window without stealing focus.
+    res = subprocess.run(["/usr/bin/open", "-g", "-a", str(TERMIUS_APP)],
+                         capture_output=True, text=True, timeout=5)
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+        raise RuntimeError(f"Failed to reopen {TERMIUS_APP}: {detail}")
+
+
+@contextlib.asynccontextmanager
+async def _acquire_wake_lock(deadline: float):
+    fd = _open_lock("wake.lock")
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        f"Port {PORT} is open with no Termius main window; timed out waiting for "
+                        f"another wake attempt within {WAKE_TIMEOUT}s."
+                    ) from None
+                await asyncio.sleep(min(WAKE_POLL, max(0.01, deadline - time.monotonic())))
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+async def _wake_for_target(deadline: float) -> tuple[str, int]:
+    async with _acquire_wake_lock(deadline):
+        try:
+            return await asyncio.to_thread(_target_ws)
+        except _NoMainWindowError as exc:
+            if not _can_auto_wake(exc.targets):
+                raise
+        await asyncio.to_thread(_reopen_termius_window)
+        while True:
+            try:
+                return await asyncio.to_thread(_target_ws)
+            except _NoMainWindowError as exc:
+                if not _can_auto_wake(exc.targets):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        f"Port {PORT} is open with no Termius main window; attempted to reopen "
+                        f"{TERMIUS_APP}, but no main window appeared within {WAKE_TIMEOUT}s."
+                    ) from None
+                await asyncio.sleep(min(WAKE_POLL, max(0.01, deadline - time.monotonic())))
 
 
 def _cdp_json(path: str):
@@ -230,7 +312,7 @@ def _target_ws() -> tuple[str, int]:
                       and "type=primary" in t.get("url", "")),
                      key=lambda t: t["url"])
     if not primary:
-        raise RuntimeError(f"Port {PORT} is open but no Termius main window is on it.")
+        raise _NoMainWindowError(targets)
     url = primary[0]["webSocketDebuggerUrl"]
     parsed = urlparse(url)
     if (parsed.scheme != "ws" or parsed.hostname != "127.0.0.1" or parsed.port != PORT
@@ -365,31 +447,78 @@ class Page:
         async with _loop_lock(loop):
             cached = _CDP_POOL.get(loop)
             if cached is not None and not cached.closed and cached.config == cfg:
-                url, self.windows = await asyncio.to_thread(_target_ws)
-                if cached.matches(url, cfg):
-                    cached.active_users += 1
-                    self._conn = cached
-                    return self
-                await cached.close()
+                try:
+                    url, self.windows = await asyncio.to_thread(_target_ws)
+                except _NoMainWindowError:
+                    await cached.close()
+                else:
+                    if cached.matches(url, cfg):
+                        cached.active_users += 1
+                        self._conn = cached
+                        return self
+                    await cached.close()
             elif cached is not None:
                 await cached.close()
 
             await asyncio.to_thread(_check_running_version)
-            url, self.windows = await asyncio.to_thread(_target_ws)
-            ws = await websockets.connect(url, max_size=64 * 1024 * 1024, proxy=None)
-            conn = _CDPConnection(loop, url, ws, cfg)
-            conn.active_users += 1
+            woke = False
+            deadline = 0.0
             try:
-                self._conn = conn
-                # Cheap probe first; the full source is only sent when this version is missing.
-                if not await self.eval(f"!!(window.__kcBridges && {KC})"):
-                    await self.eval(INSTALL)
-                _CDP_POOL[loop] = conn
-            except BaseException:
-                conn.active_users = max(0, conn.active_users - 1)
-                self._conn = None
-                await conn.close()
-                raise
+                url, self.windows = await asyncio.to_thread(_target_ws)
+            except _NoMainWindowError as exc:
+                if not _can_auto_wake(exc.targets):
+                    raise
+                woke = True
+                deadline = time.monotonic() + WAKE_TIMEOUT
+                url, self.windows = await _wake_for_target(deadline)
+
+            while True:
+                conn = None
+                try:
+                    ws = await websockets.connect(url, max_size=64 * 1024 * 1024, proxy=None)
+                    conn = _CDPConnection(loop, url, ws, cfg)
+                    conn.active_users += 1
+                    self._conn = conn
+                    # Cheap probe first; the full source is only sent when this version is missing.
+                    if not await self.eval(f"!!(window.__kcBridges && {KC})"):
+                        await self.eval(INSTALL)
+                    if woke:
+                        while not await self.call("ready"):
+                            if time.monotonic() >= deadline:
+                                raise _WakeInitTimeout(
+                                    f"Termius main window reopened on port {PORT} but did not finish "
+                                    f"initializing within {WAKE_TIMEOUT}s."
+                                )
+                            await asyncio.sleep(min(WAKE_POLL, max(0.01, deadline - time.monotonic())))
+                    _CDP_POOL[loop] = conn
+                    break
+                except BaseException as exc:
+                    if conn is not None:
+                        conn.active_users = max(0, conn.active_users - 1)
+                        self._conn = None
+                        await conn.close()
+                    if woke and isinstance(exc, Exception) and not isinstance(exc, _WakeInitTimeout):
+                        if time.monotonic() < deadline:
+                            await asyncio.sleep(min(WAKE_POLL, max(0.01, deadline - time.monotonic())))
+                            while True:
+                                try:
+                                    url, self.windows = await asyncio.to_thread(_target_ws)
+                                    break
+                                except _NoMainWindowError as no_win:
+                                    if not _can_auto_wake(no_win.targets):
+                                        raise
+                                    if time.monotonic() >= deadline:
+                                        raise RuntimeError(
+                                            f"Termius main window reopened on port {PORT} but did not finish "
+                                            f"initializing within {WAKE_TIMEOUT}s."
+                                        ) from exc
+                                    await asyncio.sleep(min(WAKE_POLL, max(0.01, deadline - time.monotonic())))
+                            continue
+                        raise RuntimeError(
+                            f"Termius main window reopened on port {PORT} but did not finish "
+                            f"initializing within {WAKE_TIMEOUT}s."
+                        ) from exc
+                    raise
         return self
 
     async def __aexit__(self, *exc):

@@ -507,6 +507,15 @@
       return true;
     },
 
+    ready() {
+      if (document.readyState && document.readyState !== 'complete') return false;
+      const s = store || (store = findStore());
+      if (!s) return false;
+      let st;
+      try { st = s.getState(); } catch (e) { return false; }
+      return !!(st && st.entities && st.terminal);
+    },
+
     hosts() {
       return state().entities.hosts.map(h => {
         const cfg = h.ssh_config || {};

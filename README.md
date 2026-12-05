@@ -130,8 +130,12 @@ open -a /Applications/Termius.app
 ```
 
 After a normal restart, the `lsof` command above should show no listener. The MCP
-server itself never opens the port or restarts Termius. Read [SECURITY.md](SECURITY.md)
-before enabling access.
+server itself never opens the port or restarts Termius. If Termius is already
+running on the debug port with its main window closed, the server automatically
+reopens the main window in the background (`open -g -a /Applications/Termius.app`)
+and waits for it to initialize (`TERMIUS_AUTO_WAKE=0` disables this;
+`TERMIUS_WAKE_TIMEOUT` sets the wait limit in seconds, default `8`). Read
+[SECURITY.md](SECURITY.md) before enabling access.
 
 ### Configure Codex
 

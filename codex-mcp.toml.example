@@ -17,3 +17,6 @@ TERMIUS_HOSTKEY = "ask"
 # TERMIUS_UPLOAD_ROOTS = "/Users/me/uploads"
 # Optional: a readable name for this client in claim listings (default: client-pid-<pid>).
 # TERMIUS_MCP_SESSION_LABEL = "codex"
+# Optional: set to "0" to disable reopening a closed Termius main window when CDP is already open.
+# TERMIUS_AUTO_WAKE = "1"
+# TERMIUS_WAKE_TIMEOUT = "8"
