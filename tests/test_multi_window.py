@@ -128,8 +128,9 @@ def cdp(monkeypatch, user_agent):
     monkeypatch.setattr(server.websockets, "connect", connect)
 
 
-def test_supported_running_version_proceeds_to_connect(monkeypatch):
-    cdp(monkeypatch, UA.format("9.38.1"))
+@pytest.mark.parametrize("version", ["9.38.1", "10.4.1"])
+def test_supported_running_version_proceeds_to_connect(monkeypatch, version):
+    cdp(monkeypatch, UA.format(version))
     with pytest.raises(Connected):
         run(server.Page().__aenter__())
 
@@ -137,12 +138,23 @@ def test_supported_running_version_proceeds_to_connect(monkeypatch):
 @pytest.mark.parametrize("ua, message", [
     (UA.format("9.39.0"), "running Termius reports 9.39.0"),
     (UA.format("9.38.10"), "running Termius reports 9.38.10"),
+    (UA.format("10.4.10"), "running Termius reports 10.4.10"),
     ("Mozilla/5.0 HeadlessChrome/120.0.0.0 Safari/537.36", "does not report a Termius"),
 ])
 def test_other_running_versions_are_refused_before_any_connection(monkeypatch, ua, message):
     """The running app decides, not the bundle on disk (which may already be updated)."""
     cdp(monkeypatch, ua)
     with pytest.raises(RuntimeError, match=message):
+        run(server.Page().__aenter__())
+
+
+def test_termius_version_override_accepts_only_that_build(monkeypatch):
+    monkeypatch.setattr(server, "TERMIUS_VERSIONS", ("10.5.0",))
+    cdp(monkeypatch, UA.format("10.5.0"))
+    with pytest.raises(Connected):
+        run(server.Page().__aenter__())
+    cdp(monkeypatch, UA.format("10.4.1"))
+    with pytest.raises(RuntimeError, match="targets Termius 10.5.0"):
         run(server.Page().__aenter__())
 
 
