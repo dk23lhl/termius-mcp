@@ -8,7 +8,7 @@
 保留你已配置的主机和熟悉的 Termius 窗口，让 Agent 通过明确的会话 ID、终端文本和传输状态完成重复操作。
 
 本项目基于 [deltaguita/termius-mcp](https://github.com/deltaguita/termius-mcp)，
-适配 **macOS 上的 Termius 9.38.1**，属于社区项目，与 Termius 官方无隶属关系。
+适配 **macOS 上的 Termius 9.38.1 与 10.4.1**，属于社区项目，与 Termius 官方无隶属关系。
 
 ## 它改善了 Computer Use 的哪些痛点？
 
@@ -41,7 +41,7 @@ Computer Use 适合导航界面、选择面板和处理弹窗。终端操作还�
 
 ## 安装与使用
 
-需要安装在 `/Applications/Termius.app` 的 Termius 9.38.1，以及 Python 3.11 以上版本。
+需要安装在 `/Applications/Termius.app` 的 Termius 9.38.1 或 10.4.1，以及 Python 3.11 以上版本。
 验证环境使用 Python 3.12。Node.js 仅用于开发测试，运行 MCP 不需要它。
 
 ```sh
@@ -71,14 +71,16 @@ lsof -nP -iTCP:9222 -sTCP:LISTEN
 
 确认只监听 `127.0.0.1:9222` 后再使用。**本机其他进程也能通过此接口访问 renderer 中的数据**；
 回环地址不等于身份认证。用完后退出 Termius，再普通启动，端口即不再开启。
-本 MCP 不会自动开启端口或重启应用。详见 [安全说明](SECURITY.md)。
+本 MCP 不会自动开启端口或重启应用；但当调试端口已开启且主窗口被关闭时，会自动在后台重新打开主窗口
+（`open -g -a /Applications/Termius.app`）并等待页面初始化完成（设置 `TERMIUS_AUTO_WAKE=0` 可关闭，
+`TERMIUS_WAKE_TIMEOUT` 可调整等待秒数，默认 `8`）。详见 [安全说明](SECURITY.md)。
 
 将 [配置样例](codex-mcp.toml.example) 合并到 `~/.codex/config.toml`，把两处
 `/absolute/path/to/termius-mcp` 替换成实际目录，保留原有配置。客户端未加载时，重启或重新加载客户端。
 不要同时启用本项目与上游服务，两者共用锁目录和同一个 Termius 窗口。
 
 在 Codex 中通过 `/mcp` 查看状态，然后直接说“用 termius MCP 列出主机和终端会话”。
-MCP 配置本身不会生成同名的 `@` 应用或 `/` 技能入口。默认提供 14 个工具；身份元数据工具
+MCP 配置本身不会生成同名的 `@` 应用或 `/` 技能入口。默认提供 15 个工具；身份元数据工具
 `list_keychain` 只在设置 `TERMIUS_ENABLE_KEYCHAIN=1` 时注册。连接、输入和上传应依据用户的明确请求执行。
 
 Claude Code 用户可以把本仓库当作插件市场安装（需要 `PATH` 上有 uv）：
@@ -105,9 +107,9 @@ claude mcp add termius -s user -e TERMIUS_CDP_PORT=9222 -e TERMIUS_HOSTKEY=ask -
 
 ## SFTP 上传
 
-先在 Termius 打开一个 SFTP 页面，一侧连接 Local，另一侧连接目标主机并进入目标目录。
-调用 `list_sftp_sessions` 获取远端会话 ID，再向 `sftp_upload` 提供本地绝对路径、该 ID 和目标目录。
-本版本只上传单个普通文件，不上传目录或符号链接；按解析后的真实路径拒绝 `~/.ssh`、`~/.aws`、`~/.netrc`、macOS 钥匙串等凭据位置。设置 `TERMIUS_UPLOAD_ROOTS`（以 `:` 分隔的绝对目录）可进一步只允许这些目录；若取值中没有任何目录（如 `:`），按配置错误处理，不会当成“未限制”。`connect_host` 自动连接的是终端，SFTP 面板仍需手动准备。
+调用 `open_sftp`（先用 `dry_run=true`）传入已保存主机的标签，可选 `directory`：需要时它会先打开 SFTP 页面，通过 Termius 自身的连接流程在一侧面板连接该主机，另一侧为空时设为 Local，并进入目标目录。已显示该主机的面板会被复用，再次调用只切换目录。两侧都是远端主机时须指定 `side`；仍在连接中、或有已编辑未回传文件的面板不会被替换。密码提示留给用户处理（结果中的 `prompt`）。也可以手动准备面板。
+调用 `list_sftp_sessions` 获取远端会话 ID（其中 `panes` 显示两侧状态），或直接使用 `open_sftp` 返回的 `session_id`，再向 `sftp_upload` 提供本地绝对路径、该 ID 和目标目录。
+本版本只上传单个普通文件，不上传目录或符号链接；按解析后的真实路径拒绝 `~/.ssh`、`~/.aws`、`~/.netrc`、macOS 钥匙串等凭据位置。设置 `TERMIUS_UPLOAD_ROOTS`（以 `:` 分隔的绝对目录）可进一步只允许这些目录；若取值中没有任何目录（如 `:`），按配置错误处理，不会当成“未限制”。`connect_host` 打开终端标签，`open_sftp` 连接 SFTP 面板。
 
 等待超时不会取消上传。使用返回的 `transfer_id` 查询 `sftp_transfer_status`，不要重复上传。
 工具读取原生队列的进度、错误和结束事件，不是识别进度条截图。100% 或队列行消失都不单独代表成功。

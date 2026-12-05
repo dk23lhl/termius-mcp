@@ -36,7 +36,7 @@ function fakeTerminal(rows, cursorY = rows.length - 1, cursorX = 0) {
 }
 
 // ---- fake Termius renderer --------------------------------------------------
-function load({ terminals = {}, sessions = [], mounted = [], withPool = true, state = {}, hostsList = null, buttons = [] } = {}) {
+function load({ terminals = {}, sessions = [], mounted = [], withPool = true, withStore = true, readyState, state = {}, hostsList = null, buttons = [] } = {}) {
   const mediatorMap = new Map(
     Object.entries(terminals).map(([id, t]) => [id, { terminalApi: { id, terminal: t } }]));
   const listFiber = hostsList ? { memoizedProps: null, stateNode: hostsList } : null;
@@ -55,7 +55,8 @@ function load({ terminals = {}, sessions = [], mounted = [], withPool = true, st
   const root = { '__reactContainer$x': { memoizedProps: null, child: storeFiber } };
   const mountedEls = new Set(mounted.map(id => terminals[id].element));
   const document = {
-    getElementById: id => (id === 'root' ? root : null),
+    ...(readyState !== undefined ? { readyState } : {}),
+    getElementById: id => (id === 'root' && withStore ? root : null),
     querySelectorAll: sel => (sel === 'button' ? buttons : []),
     contains: el => mountedEls.has(el),
   };
@@ -316,4 +317,12 @@ test('answerHostKey with only the other prompt present answers just that one', (
   kc.answerHostKey('10.0.0.2', 'add');
   assert.deepEqual(a.pressed, []);
   assert.deepEqual(b.pressed, ['Add and continue']);
+});
+
+// ---- ready --------------------------------------------------------------------
+test('ready() checks document.readyState and mounted Redux store', () => {
+  assert.equal(load().ready(), true);
+  assert.equal(load({ readyState: 'complete' }).ready(), true);
+  assert.equal(load({ readyState: 'loading' }).ready(), false);
+  assert.equal(load({ withStore: false }).ready(), false);
 });

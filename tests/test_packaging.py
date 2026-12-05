@@ -100,7 +100,8 @@ def test_plugin_settings_map_onto_variables_the_server_reads():
     env = PLUGIN["mcpServers"]["termius"]["env"]
     source = (ROOT / "server.py").read_text()
     for name in env:
-        assert f'os.environ.get("{name}"' in source, name
+        assert (f'os.environ.get("{name}"' in source
+                or f'_env_int("{name}"' in source), name
     used = {v[len("${user_config."):-1] for v in env.values()}
     assert used == set(PLUGIN["userConfig"]), "every option is used and every reference declared"
     hostkey = PLUGIN["userConfig"]["hostkey"]
