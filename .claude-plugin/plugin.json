@@ -24,7 +24,9 @@
         "TERMIUS_HOSTKEY": "${user_config.hostkey}",
         "TERMIUS_CONNECT_ALLOW": "${user_config.connect_allow}",
         "TERMIUS_UPLOAD_ROOTS": "${user_config.upload_roots}",
-        "TERMIUS_MCP_SESSION_LABEL": "${user_config.session_label}"
+        "TERMIUS_MCP_SESSION_LABEL": "${user_config.session_label}",
+        "TERMIUS_AUTO_WAKE": "${user_config.auto_wake}",
+        "TERMIUS_WAKE_TIMEOUT": "${user_config.wake_timeout}"
       }
     }
   },
@@ -59,6 +61,19 @@
       "title": "Label in claim listings",
       "description": "How this client appears when it holds a terminal claim.",
       "default": "claude-code"
+    },
+    "auto_wake": {
+      "type": "string",
+      "title": "Reopen a closed main window",
+      "description": "When the debug port is already open but the Termius main window was closed, 1 reopens it in the background; 0 leaves it closed and the tools report an error. The plugin never opens the port or restarts Termius.",
+      "options": ["1", "0"],
+      "default": "1"
+    },
+    "wake_timeout": {
+      "type": "string",
+      "title": "Reopen wait (seconds)",
+      "description": "How long to wait for the reopened main window to initialize (1-30).",
+      "default": "8"
     }
   }
 }

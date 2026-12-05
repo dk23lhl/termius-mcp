@@ -19,6 +19,13 @@
   A freshly mounted view (no `hostRight` key in its state yet) is recognised too.
 - Reuse CDP connections across tool calls, optimize the React Fiber scans, and wait on
   events instead of fixed polling.
+- When the debug port is already open and the running Termius passes the version and
+  Termius-origin checks but its main window was closed, reopen the window in the
+  background (`open -g -a /Applications/Termius.app`) and wait until the bridge reports
+  ready, instead of failing with "no Termius main window". macOS only. It never opens
+  the port or restarts Termius. `TERMIUS_AUTO_WAKE=0` disables it; `TERMIUS_WAKE_TIMEOUT`
+  sets the wait in seconds (default 8, 1-30). The Claude Code plugin exposes both as
+  `auto_wake` and `wake_timeout`.
 
 - Refuse common REPL and shell continuation prompts (`>`, `>>>`, zsh `dquote>`, psql, mysql,
   sqlite, irb/pry, redis-cli) before typing a command.
