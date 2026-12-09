@@ -65,10 +65,11 @@
     const root = document.getElementById('root');
     const key = root && Object.keys(root).find(k => k.startsWith('__reactContainer'));
     if (!key) return null;
-    const queue = [root[key]];
-    for (let visited = 0; queue.length && visited < 20000; visited++) {
-      const f = queue.shift();
-      if (!f) continue;
+    const seen = new WeakSet(), queue = [root[key]];
+    for (let i = 0; i < queue.length && i < 20000; i++) {
+      const f = queue[i];
+      if (!f || typeof f !== 'object' || seen.has(f)) continue;
+      seen.add(f);
       try {
         const mp = f.memoizedProps && f.memoizedProps.singletons
           && f.memoizedProps.singletons.mediatorPool;
@@ -118,10 +119,10 @@
   // xterm leaves when a double-width char did not fit at the end of the row.
   const logical = (b, start, end) => {
     const out = [];
+    let ln = start < end ? b.getLine(start) : null;
     for (let i = start; i < end; i++) {
-      const ln = b.getLine(i);
-      if (!ln) { out.push(''); continue; }
       const next = i + 1 < end ? b.getLine(i + 1) : null;
+      if (!ln) { out.push(''); ln = next; continue; }
       const cont = !!(next && next.isWrapped);
       let txt = ln.translateToString(!cont);
       const last = cont && ln.length ? ln.getCell(ln.length - 1) : null;
@@ -130,6 +131,7 @@
           && next.getCell(0) && next.getCell(0).getWidth() === 2) txt = txt.slice(0, -1);
       if (ln.isWrapped && out.length) out[out.length - 1] += txt;
       else out.push(txt);
+      ln = next;
     }
     return out;
   };
@@ -146,10 +148,17 @@
   // dispose it when widening again. A logical line's text does survive rewrapping, so
   // after a resize the anchor is checked, and if need be found again, by its text.
   const captures = new Map();
+  const wakeCapture = c => {
+    if (!c.waiters || !c.waiters.size) return;
+    const fns = [...c.waiters];
+    c.waiters.clear();
+    for (const fn of fns) fn();
+  };
   const releaseCapture = c => {
     c.marker.dispose();
     if (c.resize) c.resize.dispose();
     if (c.written) c.written.dispose();
+    wakeCapture(c);
   };
   // Everything that can change what readCapture returns: a parsed write, a resize, the
   // buffer's length or scroll base, the cursor, the anchor. Only usable with a write
@@ -160,17 +169,127 @@
     return [c.writes, c.resizes, b.length, b.baseY, b.cursorX, b.cursorY,
       c.marker.isDisposed ? -1 : c.marker.line, c.unresolved || ''].join(':');
   };
-  // Compare the complete rendered output before reducing the transfer. A parsed
-  // write is only a cache invalidation: it may change an omitted middle line, or
-  // change no text at all. Keep the original unchanged-text quiet-window semantics
-  // in both cases, including terminals without a parsed-write event. Direct text
-  // comparison avoids collisions; the snapshot stays in this capture's renderer.
-  const outputRevision = (c, lines) => {
-    const normalized = lines.map(line => line.trimEnd());
-    while (normalized.length && !normalized[normalized.length - 1]) normalized.pop();
-    if (!c.outputLines || c.outputLines.length !== normalized.length
-        || normalized.some((line, i) => line !== c.outputLines[i])) {
-      c.outputLines = normalized;
+  const makeAcc = (head, tail) => {
+    const capped = head >= 0 && tail >= 0;
+    return {
+      capped, headLimit: head, tailLimit: tail,
+      headLines: [], tailRing: [], tailCount: 0, allLines: [], pendingBlanks: [],
+      emitted: 0, totalChars: 0,
+      h1: 0x811c9dc5, h2: 0x9e3779b9, h3: 0x85ebca6b, h4: 0xc2b2ae35,
+    };
+  };
+  const cloneAcc = a => ({
+    capped: a.capped, headLimit: a.headLimit, tailLimit: a.tailLimit,
+    headLines: a.headLines.slice(), tailRing: a.tailRing.slice(), tailCount: a.tailCount,
+    allLines: a.allLines.slice(), pendingBlanks: a.pendingBlanks.slice(),
+    emitted: a.emitted, totalChars: a.totalChars,
+    h1: a.h1, h2: a.h2, h3: a.h3, h4: a.h4,
+  });
+  const mixHash = (acc, s) => {
+    let h1 = acc.h1, h2 = acc.h2, h3 = acc.h3, h4 = acc.h4;
+    const len = s.length;
+    h1 = Math.imul(h1 ^ len, 0x85ebca6b) >>> 0;
+    h2 = Math.imul(h2 ^ (len + 1), 0xc2b2ae35) >>> 0;
+    h3 = Math.imul(h3 ^ (len + 7), 0x27d4eb2f) >>> 0;
+    h4 = Math.imul(h4 ^ (len + 13), 0x165667b1) >>> 0;
+    for (let i = 0; i < len; i++) {
+      const ch = s.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+      h2 = Math.imul((h2 << 5 | h2 >>> 27) ^ ch, 0x9e3779b1) >>> 0;
+      h3 = Math.imul((h3 << 13 | h3 >>> 19) ^ (ch + i), 0x85ebca77) >>> 0;
+      h4 = Math.imul((h4 << 7 | h4 >>> 25) ^ (ch * 31 + i), 0xc2b2ae3d) >>> 0;
+    }
+    acc.h1 = (h1 ^ 0x9e3779b9) >>> 0;
+    acc.h2 = (h2 ^ 0x7f4a7c15) >>> 0;
+    acc.h3 = (h3 ^ 0x6c62272e) >>> 0;
+    acc.h4 = (h4 ^ 0x517cc1b7) >>> 0;
+  };
+  const emitAccLine = (acc, raw, trimmed) => {
+    mixHash(acc, trimmed);
+    acc.emitted++;
+    acc.totalChars += trimmed.length;
+    if (!acc.capped) {
+      acc.allLines.push(raw);
+      return;
+    }
+    if (acc.headLines.length < acc.headLimit) {
+      acc.headLines.push(raw);
+    } else if (acc.tailLimit > 0) {
+      acc.tailRing[acc.tailCount % acc.tailLimit] = raw;
+      acc.tailCount++;
+    } else {
+      acc.tailCount++;
+    }
+  };
+  const pushAccLogical = (acc, raw) => {
+    const trimmed = raw.trimEnd();
+    if (!trimmed) {
+      acc.pendingBlanks.push(raw);
+      return;
+    }
+    if (acc.pendingBlanks.length) {
+      for (let i = 0; i < acc.pendingBlanks.length; i++) emitAccLine(acc, acc.pendingBlanks[i], '');
+      acc.pendingBlanks.length = 0;
+    }
+    emitAccLine(acc, raw, trimmed);
+  };
+  const scanLogicalInto = (b, start, end, acc) => {
+    let ln = start < end ? b.getLine(start) : null;
+    let cur = '';
+    let hasCur = false;
+    for (let i = start; i < end; i++) {
+      const next = i + 1 < end ? b.getLine(i + 1) : null;
+      if (!ln) {
+        if (hasCur) { pushAccLogical(acc, cur); cur = ''; }
+        pushAccLogical(acc, '');
+        hasCur = false;
+        ln = next;
+        continue;
+      }
+      const cont = !!(next && next.isWrapped);
+      let txt = ln.translateToString(!cont);
+      const last = cont && ln.length ? ln.getCell(ln.length - 1) : null;
+      if (last && last.getWidth() === 1 && last.getChars() === ''
+          && next.getCell(0) && next.getCell(0).getWidth() === 2) txt = txt.slice(0, -1);
+      if (ln.isWrapped && hasCur) {
+        cur += txt;
+      } else {
+        if (hasCur) pushAccLogical(acc, cur);
+        cur = txt;
+        hasCur = true;
+      }
+      ln = next;
+    }
+    if (hasCur) pushAccLogical(acc, cur);
+  };
+  const finalizeAcc = acc => {
+    const digest = `${acc.h1}:${acc.h2}:${acc.h3}:${acc.h4}:${acc.emitted}:${acc.totalChars}`;
+    if (!acc.capped) return {lines: acc.allLines, head: acc.allLines.length, omitted: 0, digest};
+    const total = acc.headLines.length + acc.tailCount;
+    if (acc.tailCount <= acc.tailLimit) {
+      return {lines: [...acc.headLines, ...acc.tailRing.slice(0, acc.tailCount)], head: total, omitted: 0, digest};
+    }
+    const start = acc.tailCount % acc.tailLimit;
+    const tail = acc.tailLimit ? [...acc.tailRing.slice(start), ...acc.tailRing.slice(0, start)] : [];
+    return {lines: [...acc.headLines, ...tail], head: acc.headLines.length, omitted: acc.tailCount - acc.tailLimit, digest};
+  };
+  const cursorMeta = a => {
+    const b = a.terminal.buffer.active;
+    let pr = b.baseY + b.cursorY;
+    while (pr > 0 && b.getLine(pr) && b.getLine(pr).isWrapped) pr--;
+    const curRow = b.getLine(b.baseY + b.cursorY);
+    return {
+      prompt_row: pr,
+      prompt_line: logical(b, pr, afterLogicalLine(b, pr))[0] || '',
+      cursor_row: b.baseY + b.cursorY,
+      cursor_x: b.cursorX,
+      before_cursor: curRow ? curRow.translateToString(false, 0, b.cursorX) : '',
+      cols: a.terminal.cols,
+    };
+  };
+  const captureRevision = (c, digest) => {
+    if (digest !== c.outputDigest) {
+      c.outputDigest = digest;
       c.revision++;
     }
     return c.revision;
@@ -235,10 +354,11 @@
     const root = document.getElementById('root');
     const key = root && Object.keys(root).find(k => k.startsWith('__reactContainer'));
     if (!key) return null;
-    const queue = [root[key]];
+    const seen = new WeakSet(), queue = [root[key]];
     for (let i = 0; i < queue.length && i < 60000; i++) {
       const f = queue[i];
-      if (!f) continue;
+      if (!f || typeof f !== 'object' || seen.has(f)) continue;
+      seen.add(f);
       try {
         const n = f.stateNode;
         if (n && typeof n === 'object' && !(n instanceof Node)
@@ -264,15 +384,16 @@
       if (typeof terminal.registerMarker !== 'function') throw new Error('marker tracking unavailable');
       const {marker, text} = anchorAtCursor(terminal);
       const c = {id, terminal, marker, text, created: Date.now(), resized: false, recheck: false,
-        unresolved: null, resizes: 0, writes: null, outputLines: null, revision: 0};
+        unresolved: null, resizes: 0, writes: null, outputDigest: null, revision: 0,
+        frozen: null, waiters: new Set()};
       if (typeof terminal.onResize === 'function') {
-        c.resize = terminal.onResize(() => { c.resized = true; c.recheck = true; c.resizes++; });
+        c.resize = terminal.onResize(() => { c.resized = true; c.recheck = true; c.resizes++; wakeCapture(c); });
       }
       // Termius 9.38.1's xterm reports parsed writes; @xterm/headless 5.5 does not, and
       // then every read stays a full read.
       if (typeof terminal.onWriteParsed === 'function') {
         c.writes = 0;
-        c.written = terminal.onWriteParsed(() => { c.writes++; });
+        c.written = terminal.onWriteParsed(() => { c.writes++; wakeCapture(c); });
       }
       captures.set(token, c);
       return {token};
@@ -283,7 +404,8 @@
       const {marker, text} = anchorAtCursor(c.terminal);
       c.marker.dispose();
       Object.assign(c, {marker, text, resized: false, recheck: false, unresolved: null,
-        outputLines: null, revision: 0});
+        outputDigest: null, revision: 0, frozen: null});
+      wakeCapture(c);
       return true;
     },
 
@@ -307,16 +429,73 @@
       }
       const sig = captureSig(c);
       if (sig != null && sig === known) return {same: true, sig};
+      const meta = cursorMeta(api(id));
+      const capped = head >= 0 && tail >= 0;
       if (c.unresolved) {
-        const r = this.read(id, b.baseY);
-        return {...r, ...capLines(r.lines, head, tail), history_lost: false, resized: true,
+        c.frozen = null;
+        const start = logicalStart(b, b.baseY);
+        const acc = makeAcc(head, tail);
+        scanLogicalInto(b, start, b.length, acc);
+        const {lines, head: resHead, omitted, digest} = finalizeAcc(acc);
+        return {...meta, lines, head: resHead, omitted, history_lost: false, resized: true,
           anchor_lost: true, anchor_reason: c.unresolved, sig,
-          output_revision: outputRevision(c, r.lines)};
+          output_revision: captureRevision(c, digest)};
       }
       const lost = c.marker.isDisposed;
-      const r = this.read(id, lost ? 0 : afterLogicalLine(b, c.marker.line));
-      return {...r, ...capLines(r.lines, head, tail), history_lost: lost, resized: c.resized,
-        anchor_lost: false, sig, output_revision: outputRevision(c, r.lines)};
+      const start = lost ? 0 : afterLogicalLine(b, c.marker.line);
+      let acc;
+      if (!lost && capped) {
+        const anchorSpan = start - c.marker.line;
+        const frozenEnd = Math.max(start, logicalStart(b, b.baseY));
+        const frozenRows = frozenEnd - start;
+        const firstLine = frozenRows > 0 ? (b.getLine(start)?.translateToString(false) || '') : '';
+        if (c.frozen && c.frozen.resizes === c.resizes && c.frozen.anchorSpan === anchorSpan
+            && c.frozen.headLimit === head && c.frozen.tailLimit === tail
+            && frozenRows >= c.frozen.rows
+            && (c.frozen.rows === 0 || c.frozen.firstLine === firstLine)) {
+          if (frozenRows > c.frozen.rows) {
+            scanLogicalInto(b, start + c.frozen.rows, frozenEnd, c.frozen.acc);
+            c.frozen.rows = frozenRows;
+            if (!c.frozen.firstLine && frozenRows > 0) c.frozen.firstLine = firstLine;
+          }
+        } else {
+          const frozenAcc = makeAcc(head, tail);
+          if (frozenRows > 0) scanLogicalInto(b, start, frozenEnd, frozenAcc);
+          c.frozen = {rows: frozenRows, resizes: c.resizes, anchorSpan,
+            headLimit: head, tailLimit: tail, firstLine, acc: frozenAcc};
+        }
+        acc = cloneAcc(c.frozen.acc);
+        scanLogicalInto(b, frozenEnd, b.length, acc);
+      } else {
+        c.frozen = null;
+        acc = makeAcc(head, tail);
+        scanLogicalInto(b, start, b.length, acc);
+      }
+      const {lines, head: resHead, omitted, digest} = finalizeAcc(acc);
+      return {...meta, lines, head: resHead, omitted, history_lost: lost, resized: c.resized,
+        anchor_lost: false, sig, output_revision: captureRevision(c, digest)};
+    },
+
+    waitCapture(id, token, known, head, tail, waitMs) {
+      const first = this.readCapture(id, token, known, head, tail);
+      if (!first.same || !(waitMs > 0) || typeof setTimeout !== 'function') return first;
+      const c = captures.get(token);
+      if (!c || c.writes == null) return first;
+      return new Promise((resolve, reject) => {
+        let done = false;
+        let timer = null;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          c.waiters.delete(finish);
+          if (timer != null && typeof clearTimeout === 'function') clearTimeout(timer);
+          if (captures.get(token) !== c) { resolve({same: true, sig: known}); return; }
+          try { resolve(this.readCapture(id, token, known, head, tail)); }
+          catch (e) { reject(e); }
+        };
+        c.waiters.add(finish);
+        timer = setTimeout(finish, Math.min(waitMs, 5000));
+      });
     },
 
     stopCapture(id, token) {
@@ -326,6 +505,15 @@
       releaseCapture(c);
       captures.delete(token);
       return true;
+    },
+
+    ready() {
+      if (document.readyState && document.readyState !== 'complete') return false;
+      const s = store || (store = findStore());
+      if (!s) return false;
+      let st;
+      try { st = s.getState(); } catch (e) { return false; }
+      return !!(st && st.entities && st.terminal);
     },
 
     hosts() {
@@ -367,22 +555,25 @@
 
     sessions() {
       const t = state().terminal;
-      return Object.values(t.all || {}).map(s => ({
-        id: s.id,
-        title: s.title || null,
-        // Local tabs have no saved host; their tab title is the only name.
-        name: (s.host && s.host.label) || s.title || s.id.slice(0, 8),
-        protocol: s.connectionProtocol || null,
-        host: s.host ? s.host.label || null : null,
-        address: s.host ? s.host.address || null : null,
-        connected: !!s.connectionEstablished,
-        active: !!s.isActive,
-        // reachable = we hold its xterm (pool or DOM); mounted = its tab is in the DOM now.
-        rendered: !!api(s.id),
-        via: apiFromPool(s.id) ? 'pool' : (api(s.id) ? 'dom' : null),
-        mounted: (() => { const a = api(s.id); return !!(a && a.terminal.element
-          && document.contains(a.terminal.element)); })(),
-      }));
+      return Object.values(t.all || {}).map(s => {
+        const fromPool = apiFromPool(s.id);
+        const a = fromPool || api(s.id);
+        return {
+          id: s.id,
+          title: s.title || null,
+          // Local tabs have no saved host; their tab title is the only name.
+          name: (s.host && s.host.label) || s.title || s.id.slice(0, 8),
+          protocol: s.connectionProtocol || null,
+          host: s.host ? s.host.label || null : null,
+          address: s.host ? s.host.address || null : null,
+          connected: !!s.connectionEstablished,
+          active: !!s.isActive,
+          // reachable = we hold its xterm (pool or DOM); mounted = its tab is in the DOM now.
+          rendered: !!a,
+          via: fromPool ? 'pool' : (a ? 'dom' : null),
+          mounted: !!(a && a.terminal.element && document.contains(a.terminal.element)),
+        };
+      });
     },
 
     // Logical lines (soft-wrapped rows joined) from absolute row `from`
@@ -405,7 +596,7 @@
       return {
         lines: logical(b, start, b.length),
         prompt_row: pr,
-        prompt_line: logical(b, pr, b.length)[0] || '',
+        prompt_line: logical(b, pr, afterLogicalLine(b, pr))[0] || '',
         cursor_row: b.baseY + b.cursorY,
         cursor_x: b.cursorX,
         before_cursor: curRow ? curRow.translateToString(false, 0, b.cursorX) : '',
