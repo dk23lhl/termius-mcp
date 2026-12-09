@@ -285,3 +285,66 @@ def test_list_sftp_sessions_without_a_view_points_to_open_sftp(bridge, monkeypat
     result = run(server.list_sftp_sessions())
     assert result["view_open"] is False and result["sessions"] == []
     assert "open_sftp" in result["hint"] and calls == ["sftpPanes"]
+
+
+def test_sftp_upload_on_conflict_validation_and_env(home, uploads, monkeypatch):
+    f = _file(home / "docs" / "notes.txt")
+    with pytest.raises(ValueError, match="on_conflict"):
+        run(server.sftp_upload(str(f), "remote", "/upload", on_conflict="skip"))
+    monkeypatch.setenv("TERMIUS_SFTP_OVERWRITE", "invalid")
+    with pytest.raises(ValueError, match="TERMIUS_SFTP_OVERWRITE"):
+        run(server.sftp_upload(str(f), "remote", "/upload"))
+    assert uploads == []
+
+    monkeypatch.delenv("TERMIUS_SFTP_OVERWRITE", raising=False)
+    assert run(server.sftp_upload(str(f), "remote", "/upload"))["status"] == "completed"
+    assert uploads[-1]["on_conflict"] == "ask"
+
+    monkeypatch.setenv("TERMIUS_SFTP_OVERWRITE", "replace")
+    assert run(server.sftp_upload(str(f), "remote", "/upload"))["status"] == "completed"
+    assert uploads[-1]["on_conflict"] == "replace"
+
+
+def test_sftp_upload_pauses_immediately_on_awaiting_confirmation(bridge, monkeypatch, tmp_path):
+    f = tmp_path / "sample.txt"
+    f.write_text("abc")
+    calls = []
+
+    async def call(fn, *args):
+        calls.append(fn)
+        if fn == "startUpload":
+            return {"transfer_id": None, "status": "awaiting_confirmation",
+                    "needs_confirmation": True, "prompt": "overwrite"}
+        raise AssertionError(f"unexpected call: {fn}")
+
+    monkeypatch.setattr(bridge, "call", call)
+    res = run(server.sftp_upload(str(f), "remote-a", "/upload", timeout=30))
+    assert res["status"] == "awaiting_confirmation"
+    assert res["needs_confirmation"] is True
+    assert res["prompt"] == "overwrite"
+    assert calls == ["startUpload"]
+
+
+def test_sftp_upload_stops_waiting_when_native_overwrite_dialog_appears(bridge, monkeypatch, tmp_path):
+    f = tmp_path / "sample.txt"
+    f.write_text("abc")
+    bridge.supports_wait = True
+    calls = []
+
+    async def call(fn, *args):
+        calls.append(fn)
+        if fn == "startUpload":
+            return {"transfer_id": args[0]["token"], "status": "preparing",
+                    "needs_confirmation": False, "prompt": None}
+        if fn == "waitTransfer":
+            return {"transfer_id": args[0], "status": "preparing",
+                    "needs_confirmation": True, "prompt": "overwrite"}
+        raise AssertionError(f"unexpected call: {fn}")
+
+    monkeypatch.setattr(bridge, "call", call)
+    res = run(server.sftp_upload(str(f), "remote-a", "/upload", timeout=30))
+    assert res["status"] == "preparing"
+    assert res["needs_confirmation"] is True
+    assert res["prompt"] == "overwrite"
+    assert "native overwrite confirmation dialog" in res["next_step"]
+    assert calls == ["startUpload", "waitTransfer"]

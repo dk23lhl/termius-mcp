@@ -25,6 +25,10 @@ function fixture() {
     return copy; // Actual nc.clone constructs a new local filesystem client.
   };
   const remote = makeSession('remote-a', '/upload');
+  let remoteEntries = null;
+  remote.readDir = async () => remoteEntries || [];
+  let lastTransferArgs = null;
+  let dialogButtons = [];
   const state = {transferStreams: [], terminal: {all: {
     a: {id: 'a', isActive: false}, b: {id: 'b', isActive: true}},
     tabs: [{id: 'tab-a', tabType: 'terminalTab', terminalId: 'a'}]}};
@@ -45,7 +49,8 @@ function fixture() {
     state: {hostLeft: 'localhost', hostRight: {label: 'server-a', address: '192.0.2.1', password: 'SECRET'}},
     // Termius 10.4.1 shape: the 9.38.1 handleTransferFromLocalTo* names are gone.
     handleTransferFromSystemToLeft() {}, handleTransferFromSystemToRight() {},
-    async handleTransfer({source, destination, items}) {
+    async handleTransfer({source, destination, items, skipConflictResolver}) {
+      lastTransferArgs = {source, destination, items, skipConflictResolver};
       uploads++;
       stream = new EventEmitter();
       Object.assign(stream, {source: source.clone(), destination: destination.clone(), data: {files: [{source: {path: items[0].filename, origin: items[0]}}]},
@@ -54,11 +59,17 @@ function fixture() {
       setTransferStreams(queueSet(state.transferStreams, 'native-1', stream));
     }};
   const root = {__reactContainer$test: {memoizedProps: {store}, child: {stateNode: pane}}};
-  const context = vm.createContext({window: {__kc: {}}, document: {getElementById: id => id === 'root' ? root : null},
-    Node: class {}, Map, console, setTimeout, clearTimeout});
+  const context = vm.createContext({window: {__kc: {}}, document: {
+    getElementById: id => id === 'root' ? root : null,
+    querySelectorAll: sel => sel === 'button' ? dialogButtons : [],
+  },
+    Node: class {}, Map, console, setTimeout, clearTimeout, setInterval, clearInterval});
   if (fs.existsSync(file)) vm.runInContext(fs.readFileSync(file, 'utf8'), context);
   return {bridge: context.window.__kc, state, pane, actions, observers, stream: () => stream,
-    setTransferStreams, queueSet, queueDelete, uploads: () => uploads};
+    setTransferStreams, queueSet, queueDelete, uploads: () => uploads,
+    setRemoteEntries: entries => { remoteEntries = entries; },
+    setDialogButtons: btns => { dialogButtons = btns; },
+    lastTransferArgs: () => lastTransferArgs};
 }
 const request = {token: 'job-1', session: 'remote-a', local_path: '/Users/test/a.txt',
   local_directory: '/Users/test', filename: 'a.txt', remote_directory: '/upload', size: 3};
@@ -403,4 +414,83 @@ test('native.js scans React fibers once per sftpPanes/openSftp call and caches t
   rootLookups = 0;
   assert.throws(() => b.closeSession('missing'), /session/);
   assert.equal(rootLookups, 0);
+});
+
+test('sftp upload pauses for confirmation when remote file exists under on_conflict=ask and allows replace retry', async () => {
+  const f = fixture();
+  f.setRemoteEntries([{filename: 'a.txt', isDirectory: false, isLink: false, attrs: {size: 99}}]);
+  const paused = await f.bridge.startUpload({...request, on_conflict: 'ask'});
+  assert.equal(paused.status, 'awaiting_confirmation');
+  assert.equal(paused.needs_confirmation, true);
+  assert.equal(paused.prompt, 'overwrite');
+  assert.equal(paused.transfer_id, null);
+  assert.equal(paused.conflict.remote_path, '/upload/a.txt');
+  assert.equal(paused.conflict.existing_size, 99);
+  assert.equal(paused.conflict.exact_match, true);
+  assert.equal(f.uploads(), 0);
+
+  // No pending job lock was left behind, so confirming with on_conflict=replace succeeds immediately.
+  const started = await f.bridge.startUpload({...request, token: 'job-2', on_conflict: 'replace'});
+  await flush();
+  assert.equal(started.status, 'preparing');
+  assert.equal(f.uploads(), 1);
+  assert.equal(f.lastTransferArgs().skipConflictResolver, true);
+  f.stream().filesTransferred = 1;
+  f.stream().emit('end');
+  assert.equal(f.bridge.transferStatus('job-2').status, 'completed');
+});
+
+test('sftp upload detects case-insensitive remote filename conflict under on_conflict=ask', async () => {
+  const f = fixture();
+  f.setRemoteEntries([{filename: 'A.TXT', isDirectory: false, attrs: {size: 12}}]);
+  const paused = await f.bridge.startUpload({...request, on_conflict: 'ask'});
+  assert.equal(paused.status, 'awaiting_confirmation');
+  assert.equal(paused.needs_confirmation, true);
+  assert.equal(paused.conflict.existing_filename, 'A.TXT');
+  assert.equal(paused.conflict.exact_match, false);
+  assert.equal(f.uploads(), 0);
+});
+
+test('sftp upload refuses overwriting an existing directory or symlink even with on_conflict=replace', async () => {
+  const f1 = fixture();
+  f1.setRemoteEntries([{filename: 'a.txt', isDirectory: true}]);
+  await assert.rejects(() => f1.bridge.startUpload({...request, on_conflict: 'replace'}), /directory/);
+  assert.equal(f1.uploads(), 0);
+
+  const f2 = fixture();
+  f2.setRemoteEntries([{filename: 'a.txt', isDirectory: false, isLink: true}]);
+  await assert.rejects(() => f2.bridge.startUpload({...request, on_conflict: 'replace'}), /symbolic link/);
+  assert.equal(f2.uploads(), 0);
+});
+
+test('waitTransfer wakes immediately when native overwrite modal is visible without clicking buttons', async () => {
+  const f = fixture();
+  let clicked = 0;
+  f.pane.handleTransfer = () => new Promise(() => {}); // Simulate Termius awaiting modal resolution.
+  await f.bridge.startUpload(request);
+  const modal = {
+    textContent: 'File already existsAn item named "a.txt" already exists in this location.StopSkipReplaceDuplicate',
+    querySelectorAll: sel => sel === 'button' ? [
+      {textContent: 'Stop', click() { clicked++; }},
+      {textContent: 'Replace', click() { clicked++; }},
+    ] : [],
+  };
+  const replaceBtn = {textContent: 'Replace', parentElement: modal, click() { clicked++; }};
+  const t0 = Date.now();
+  setTimeout(() => { f.setDialogButtons([replaceBtn]); }, 30);
+  const res = await f.bridge.waitTransfer('job-1', 4000);
+  assert.ok(Date.now() - t0 < 1000);
+  assert.equal(res.status, 'preparing');
+  assert.equal(res.needs_confirmation, true);
+  assert.equal(res.prompt, 'overwrite');
+  assert.equal(clicked, 0);
+});
+
+test('SftpUserError from native overwrite Stop/close resolves as cancelled', async () => {
+  const f = fixture();
+  class SftpUserError extends Error { constructor() { super('stopped'); this.name = 'SftpUserError'; } }
+  f.pane.handleTransfer = async () => { throw new SftpUserError(); };
+  await f.bridge.startUpload(request);
+  await flush();
+  assert.equal(f.bridge.transferStatus('job-1').status, 'cancelled');
 });

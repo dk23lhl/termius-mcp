@@ -112,8 +112,9 @@ claude mcp add termius -s user -e TERMIUS_CDP_PORT=9222 -e TERMIUS_HOSTKEY=ask -
 本版本只上传单个普通文件，不上传目录或符号链接；按解析后的真实路径拒绝 `~/.ssh`、`~/.aws`、`~/.netrc`、macOS 钥匙串等凭据位置。设置 `TERMIUS_UPLOAD_ROOTS`（以 `:` 分隔的绝对目录）可进一步只允许这些目录；若取值中没有任何目录（如 `:`），按配置错误处理，不会当成“未限制”。`connect_host` 打开终端标签，`open_sftp` 连接 SFTP 面板。
 
 等待超时不会取消上传。使用返回的 `transfer_id` 查询 `sftp_transfer_status`，不要重复上传。
+默认情况下（`on_conflict="ask"`，或环境变量 `TERMIUS_SFTP_OVERWRITE=ask`），若远端目标目录已存在同名（或仅大小写不同）文件，`sftp_upload` 会在真正触发传输前暂停并返回 `status="awaiting_confirmation"`（`needs_confirmation=true`、`prompt="overwrite"`），由 AI 暂停并询问用户是否执行覆盖；仅在用户明确确认后，才以 `on_conflict="replace"` 重新调用（若需要全局默认覆盖，可设 `TERMIUS_SFTP_OVERWRITE=replace`）。
 工具读取原生队列的进度、错误和结束事件，不是识别进度条截图。100% 或队列行消失都不单独代表成功。
-覆盖冲突等原生弹窗留给用户处理。
+若因竞态等情况仍触发了原生覆盖确认弹窗，工具会立即停止等待并回报 `prompt="overwrite"`，弹窗按钮仍留给用户在 Termius 中操作。
 
 ## 结果边界与测试
 

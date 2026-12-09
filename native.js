@@ -165,10 +165,44 @@
   };
   const jobs = new Map();
   const uploadTag = Symbol('termius-local-upload');
-  const visibleJob = j => ({transfer_id: j.token, native_task_id: j.nativeId || null,
-    status: j.status, finalized: j.finalized, session: j.session, local_path: j.localPath,
-    remote_directory: j.remoteDirectory, filename: j.filename, size: j.size,
-    progress: {...j.progress}, error: j.error || null, prior_errors: [...j.priorErrors]});
+  const detectOverwriteDialog = filename => {
+    if (!filename || typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return false;
+    const want = String(filename);
+    for (const b of document.querySelectorAll('button')) {
+      if ((b.textContent || '').trim() !== 'Replace') continue;
+      let n = b;
+      for (let i = 0; i < 12 && n.parentElement; i++) {
+        n = n.parentElement;
+        const text = n.textContent || '';
+        if (!/file already exists/i.test(text)) continue;
+        if (!text.includes(want)) continue;
+        const buttons = typeof n.querySelectorAll === 'function' ? [...n.querySelectorAll('button')] : [];
+        if (buttons.some(x => ['Stop', 'Skip'].includes((x.textContent || '').trim()))) return true;
+      }
+    }
+    return false;
+  };
+  const findRemoteConflict = async (destination, filename) => {
+    if (typeof destination.readDir !== 'function') return null;
+    const entries = await destination.readDir();
+    if (!Array.isArray(entries)) return null;
+    const exact = entries.find(e => e && e.filename === filename);
+    if (exact) return {entry: exact, exact: true};
+    const lower = filename.toLowerCase();
+    const ci = entries.find(e => e && typeof e.filename === 'string' && e.filename.toLowerCase() === lower);
+    return ci ? {entry: ci, exact: false} : null;
+  };
+  const visibleJob = j => {
+    const awaitingDialog = !j.finalized && !j.nativeId && j.status === 'preparing' && detectOverwriteDialog(j.filename);
+    return {
+      transfer_id: j.token, native_task_id: j.nativeId || null,
+      status: j.status, finalized: j.finalized,
+      needs_confirmation: awaitingDialog, prompt: awaitingDialog ? 'overwrite' : null,
+      session: j.session, local_path: j.localPath,
+      remote_directory: j.remoteDirectory, filename: j.filename, size: j.size,
+      progress: {...j.progress}, error: j.error || null, prior_errors: [...j.priorErrors],
+    };
+  };
   const progressFields = ['percentage', 'transferred', 'remaining', 'length', 'speed', 'filesTransferred'];
   const errorText = e => String(Array.isArray(e) ? e.map(x => x?.error || 'transfer error').join('; ')
     : e?.message || e || 'transfer error').slice(0, 2000);
@@ -362,7 +396,8 @@
   };
 
   bridge.startUpload = async request => {
-    const {token, session, local_path, local_directory, filename, remote_directory, size} = request;
+    const {token, session, local_path, local_directory, filename, remote_directory, size, on_conflict = 'ask'} = request;
+    if (!['ask', 'replace'].includes(on_conflict)) throw new Error(`on_conflict must be ask or replace, not ${JSON.stringify(on_conflict)}`);
     if (!token || jobs.has(token)) throw new Error('unique transfer token required');
     if (!local_path?.startsWith('/') || !local_directory?.startsWith('/') || !remote_directory?.startsWith('/')
         || !filename || filename.includes('/') || /[\x00-\x1f\x7f-\x9f]/.test(filename)
@@ -415,6 +450,43 @@
     for (const old of jobs.values()) {
       if (!old.finalized && old.session === session && old.filename === filename
           && norm(old.remoteDirectory) === norm(remote_directory)) throw new Error('upload already pending');
+    }
+    const conflict = await findRemoteConflict(destination, filename);
+    if (conflict) {
+      const {entry, exact} = conflict;
+      const isDir = !!entry.isDirectory;
+      const isLink = !!(entry.isLink || entry.isSymbolicLink);
+      if (exact && isDir) throw new Error(`remote path already exists as a directory (${entry.filename}); cannot overwrite a directory with a file`);
+      if (exact && isLink) throw new Error(`remote path already exists as a symbolic link (${entry.filename}); handle it manually in Termius`);
+      if (on_conflict === 'ask') {
+        const base = norm(remote_directory);
+        const remotePath = (base === '/' ? '' : base) + '/' + entry.filename;
+        return {
+          transfer_id: null,
+          native_task_id: null,
+          status: 'awaiting_confirmation',
+          finalized: true,
+          needs_confirmation: true,
+          prompt: 'overwrite',
+          session,
+          local_path,
+          remote_directory,
+          filename,
+          size,
+          progress: {},
+          conflict: {
+            remote_path: remotePath,
+            existing_filename: entry.filename,
+            existing_size: Number.isFinite(entry.attrs?.size) ? entry.attrs.size : null,
+            exact_match: exact,
+            is_directory: isDir,
+            is_link: isLink,
+          },
+          error: null,
+          prior_errors: [],
+          next_step: 'Remote file already exists; pause and ask the user whether to replace (overwrite) it. Only after explicit user confirmation, call sftp_upload again with on_conflict="replace".',
+        };
+      }
     }
     const j = {token, session, filename, size, localPath: local_path, remoteDirectory: remote_directory,
       status: 'preparing', finalized: false, progress: {}, nativeId: null, error: null, priorErrors: [],
@@ -476,15 +548,20 @@
       }
     };
     unsubscribe = s.subscribe(scan);
-    // Native UI may wait for an overwrite/error dialog. Return the job immediately;
-    // never press its buttons or silently start another transfer on timeout.
-    Promise.resolve().then(() => p.handleTransfer({source, destination, items: [item],
+    // Native UI may wait for an overwrite/error dialog when conflict pre-check was unavailable
+    // or a race occurred. Never press its buttons or silently start another transfer on timeout.
+    const transferPayload = {source, destination, items: [item],
       getSessionId: () => session,
       throttleRefresh: () => { const fn = p['throttleRefresh' + hits[0].side]; if (typeof fn === 'function') fn(); },
-    })).then(() => {
+    };
+    if (on_conflict === 'replace') transferPayload.skipConflictResolver = true;
+    Promise.resolve().then(() => p.handleTransfer(transferPayload)).then(() => {
       scan();
-      if (!j.nativeId && !j.finalized) finish('unknown', 'native UI returned without an observable transfer; inspect its dialog, do not retry');
-    }).catch(e => finish('failed', errorText(e)));
+      if (!j.nativeId && !j.finalized) finish('unknown', 'native UI returned without an observable transfer (overwrite dialog may have been skipped); inspect Termius, do not retry');
+    }).catch(e => {
+      if (e && e.name === 'SftpUserError') finish('cancelled', 'native transfer stopped in overwrite dialog');
+      else finish('failed', errorText(e));
+    });
     return visibleJob(j);
   };
   bridge.transferStatus = token => {
@@ -496,18 +573,26 @@
     const j = jobs.get(token);
     if (!j) throw new Error('transfer record unavailable (renderer reloaded or ID unknown); do not retry automatically');
     const terminal = j.finalized || ['completed', 'failed', 'cancelled', 'incomplete', 'unknown'].includes(j.status);
-    if (terminal || !(waitMs > 0) || typeof setTimeout !== 'function') return visibleJob(j);
+    const awaitingDialog = !j.finalized && !j.nativeId && j.status === 'preparing' && detectOverwriteDialog(j.filename);
+    if (terminal || awaitingDialog || !(waitMs > 0) || typeof setTimeout !== 'function') return visibleJob(j);
     return new Promise(resolve => {
       let done = false;
       let timer = null;
+      let poll = null;
       const finishWait = () => {
         if (done) return;
         done = true;
         j.waiters.delete(finishWait);
         if (timer != null && typeof clearTimeout === 'function') clearTimeout(timer);
+        if (poll != null && typeof clearInterval === 'function') clearInterval(poll);
         resolve(visibleJob(j));
       };
       j.waiters.add(finishWait);
+      if (!j.nativeId && j.status === 'preparing' && typeof setInterval === 'function') {
+        poll = setInterval(() => {
+          if (j.finalized || j.nativeId || detectOverwriteDialog(j.filename)) finishWait();
+        }, 200);
+      }
       timer = setTimeout(finishWait, Math.min(waitMs, 5000));
     });
   };
